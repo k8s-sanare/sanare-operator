@@ -1,0 +1,9 @@
+apiVersion: remediation.billy-rubin.dev/v1alpha1
+kind: Incident
+metadata:
+  labels:
+    app.kubernetes.io/name: sanare
+    app.kubernetes.io/managed-by: kustomize
+  name: incident-sample
+spec:
+  # TODO(user): Add fields here
