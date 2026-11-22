@@ -43,25 +43,26 @@ var _ = Describe("RemediationPolicy Controller", func() {
 			Name:      resourceName,
 			Namespace: resourceNamespace,
 		}
-		remediationpolicy := &remediationv1alpha1.RemediationPolicy{}
 
 		BeforeEach(func() {
 			By("creating the custom resource for the Kind RemediationPolicy")
-			err := k8sClient.Get(ctx, typeNamespacedName, remediationpolicy)
+			existing := &remediationv1alpha1.RemediationPolicy{}
+			err := k8sClient.Get(ctx, typeNamespacedName, existing)
 			if err != nil && errors.IsNotFound(err) {
 				resource := &remediationv1alpha1.RemediationPolicy{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      resourceName,
 						Namespace: resourceNamespace,
 					},
-					// TODO(user): Specify other spec details if needed.
+					Spec: remediationv1alpha1.RemediationPolicySpec{
+						AllowedPaths: []string{"/spec/template/spec/containers/0/image"},
+					},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
 			}
 		})
 
 		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
 			resource := &remediationv1alpha1.RemediationPolicy{}
 			err := k8sClient.Get(ctx, typeNamespacedName, resource)
 			Expect(err).NotTo(HaveOccurred())
@@ -69,6 +70,7 @@ var _ = Describe("RemediationPolicy Controller", func() {
 			By("Cleanup the specific resource instance RemediationPolicy")
 			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
 		})
+
 		It("should successfully reconcile the resource", func() {
 			By("Reconciling the created resource")
 			controllerReconciler := &RemediationPolicyReconciler{
@@ -80,8 +82,6 @@ var _ = Describe("RemediationPolicy Controller", func() {
 				NamespacedName: typeNamespacedName,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
 		})
 	})
 })

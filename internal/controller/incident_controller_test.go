@@ -43,25 +43,29 @@ var _ = Describe("Incident Controller", func() {
 			Name:      resourceName,
 			Namespace: resourceNamespace,
 		}
-		incident := &remediationv1alpha1.Incident{}
 
 		BeforeEach(func() {
 			By("creating the custom resource for the Kind Incident")
-			err := k8sClient.Get(ctx, typeNamespacedName, incident)
+			existing := &remediationv1alpha1.Incident{}
+			err := k8sClient.Get(ctx, typeNamespacedName, existing)
 			if err != nil && errors.IsNotFound(err) {
 				resource := &remediationv1alpha1.Incident{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      resourceName,
 						Namespace: resourceNamespace,
 					},
-					// TODO(user): Specify other spec details if needed.
+					Spec: remediationv1alpha1.IncidentSpec{
+						TargetRef:  "test-deployment",
+						PolicyRef:  "test-policy",
+						Reason:     remediationv1alpha1.ReasonCrashLoopBackOff,
+						DetectedAt: metav1.Now(),
+					},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
 			}
 		})
 
 		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
 			resource := &remediationv1alpha1.Incident{}
 			err := k8sClient.Get(ctx, typeNamespacedName, resource)
 			Expect(err).NotTo(HaveOccurred())
@@ -69,6 +73,7 @@ var _ = Describe("Incident Controller", func() {
 			By("Cleanup the specific resource instance Incident")
 			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
 		})
+
 		It("should successfully reconcile the resource", func() {
 			By("Reconciling the created resource")
 			controllerReconciler := &IncidentReconciler{
@@ -80,8 +85,6 @@ var _ = Describe("Incident Controller", func() {
 				NamespacedName: typeNamespacedName,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
 		})
 	})
 })
