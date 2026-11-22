@@ -5,7 +5,7 @@ metadata:
 spec:
   targetSelector:
     matchLabels:
-      app: test
+      app: nginx
   mode: DryRun
   analyzer: Rules
   maxAttempts: 5

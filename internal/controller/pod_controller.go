@@ -55,15 +55,14 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	if dep == nil {
 		return ctrl.Result{}, nil
 	}
-	log.Info("pod failed", "pod", pod.Name, "deployment", dep.Name, "reason", reason)
+	log.V(1).Info("pod failed", "pod", pod.Name, "deployment", dep.Name, "reason", reason)
 
 	policy, err := r.getPolicy(ctx, dep, log)
 	if err != nil {
-		log.Info("Failed to get policy")
 		return ctrl.Result{}, err
 	}
 	if policy == nil {
-		log.Info("No policy found for given deployment")
+		log.V(1).Info("No policy found for given deployment")
 		return ctrl.Result{}, nil
 	}
 
@@ -142,7 +141,7 @@ func (r *PodReconciler) getPolicy(ctx context.Context, dep *appsv1.Deployment, l
 		return nil, err
 	}
 
-	depLabels := labels.Set(dep.Labels)
+	depTemplateLabels := labels.Set(dep.Spec.Template.Labels)
 	var chosen *v1alpha1.RemediationPolicy
 	for _, policy := range policies.Items {
 		selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.TargetSelector)
@@ -150,7 +149,7 @@ func (r *PodReconciler) getPolicy(ctx context.Context, dep *appsv1.Deployment, l
 			log.Error(err, "invalid targetSelector, skipping policy", "policy", policy.Name)
 			continue
 		}
-		if !selector.Matches(depLabels) {
+		if !selector.Matches(depTemplateLabels) {
 			continue
 		}
 		if chosen == nil || olderPolicy(&policy, chosen) {

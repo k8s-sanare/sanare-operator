@@ -50,7 +50,7 @@ type CircuitBreaker struct {
 
 // RemediationPolicySpec defines the desired state of RemediationPolicy
 type RemediationPolicySpec struct {
-	// targetSelector - which Deployments in namespace are covered by policy.
+	// targetSelector - which pods in deployment.spec.template in namespace are covered by policy.
 	// Required, but empty selector {} is acceptable
 	// +required
 	TargetSelector metav1.LabelSelector `json:"targetSelector"`

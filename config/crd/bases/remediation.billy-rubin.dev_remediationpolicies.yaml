@@ -105,7 +105,7 @@ spec:
                 type: string
               targetSelector:
                 description: |-
-                  targetSelector - which Deployments in namespace are covered by policy.
+                  targetSelector - which pods in deployment.spec.template in namespace are covered by policy.
                   Required, but empty selector {} is acceptable
                 properties:
                   matchExpressions:
