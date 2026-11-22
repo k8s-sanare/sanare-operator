@@ -61,22 +61,21 @@ spec:
                   Единственное изменяемое поле spec.
                 type: boolean
               detectedAt:
-                description: detectedAt - время обнаружения сбоя, начало отсчёта MTTR.
+                description: detectedAt - time stamp of failure detection
                 format: date-time
                 type: string
                 x-kubernetes-validations:
                 - message: detectedAt is immutable
                   rule: self == oldSelf
               policyRef:
-                description: policyRef - имя RemediationPolicy, по правилам которой
-                  идёт обработка.
+                description: policyRef - RemediationPolicy name, that defies processing.
                 minLength: 1
                 type: string
                 x-kubernetes-validations:
                 - message: policyRef is immutable
                   rule: self == oldSelf
               reason:
-                description: reason - причина сбоя.
+                description: reason - cause of pod's failure.
                 enum:
                 - CrashLoopBackOff
                 - ImagePullBackOff
@@ -88,7 +87,7 @@ spec:
                 - message: reason is immutable
                   rule: self == oldSelf
               targetRef:
-                description: targetRef - имя Deployment (namespace тот же, что у инцидента).
+                description: targetRef - Deployment name
                 minLength: 1
                 type: string
                 x-kubernetes-validations:
@@ -104,11 +103,11 @@ spec:
             description: status defines the observed state of Incident
             properties:
               attempt:
-                description: attempt - номер текущей попытки.
+                description: attempt - current attempt number
                 format: int32
                 type: integer
               conditions:
-                description: conditions - стандартные условия для kubectl describe.
+                description: conditions - standard conditions for kubectl describe.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -168,11 +167,11 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               observedGeneration:
-                description: observedGeneration - какую версию spec оператор уже учёл.
+                description: observedGeneration - spec version that operator mentioned
                 format: int64
                 type: integer
               phase:
-                description: phase - текущая фаза автомата.
+                description: phase - current phase of processing of incident
                 enum:
                 - Detected
                 - Collecting
@@ -187,11 +186,11 @@ spec:
                 - Failed
                 type: string
               resolvedAt:
-                description: resolvedAt - время итога, конец отсчёта MTTR.
+                description: resolvedAt - timestamp of resolving
                 format: date-time
                 type: string
               result:
-                description: result - итог обработки.
+                description: result - processing result.
                 enum:
                 - Resolved
                 - RolledBack
@@ -200,8 +199,7 @@ spec:
                 - Proposed
                 type: string
               sessionID:
-                description: sessionID - ID сессии таблицы маппинга (только ID, без
-                  содержимого).
+                description: sessionID - session ID of map table
                 type: string
             type: object
         required:

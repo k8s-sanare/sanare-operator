@@ -53,8 +53,7 @@ spec:
             description: spec defines the desired state of RemediationPolicy
             properties:
               allowedPaths:
-                description: allowedPaths - какие поля можно менять (только внутри
-                  /spec/template).
+                description: allowedPaths - fields that are acceptable to change
                 items:
                   type: string
                   x-kubernetes-validations:
@@ -64,43 +63,41 @@ spec:
                 type: array
               analyzer:
                 default: Rules
-                description: analyzer - какой анализатор формирует правку.
+                description: analyzer - type of analyzer that forms edit
                 enum:
                 - Rules
                 - External
                 type: string
               circuitBreaker:
-                description: circuitBreaker - предохранитель при массовых сбоях.
+                description: circuitBreaker - a safeguard against mass failures.
                 properties:
                   maxActiveIncidents:
-                    description: maxActiveIncidents - порог одновременных инцидентов;
-                      выше него автоматика останавливается.
+                    description: maxActiveIncidents - threshold of concurrent incidents
                     format: int32
                     minimum: 1
                     type: integer
                 type: object
               cooldown:
                 default: 10m
-                description: cooldown - пауза между воздействиями на один объект.
+                description: cooldown - pause between sessions
                 type: string
               mappingTTL:
                 default: 10m
-                description: mappingTTL - время жизни таблицы маппинга в памяти оператора
-                  (не больше 1h).
+                description: mappingTTL - mapping table ttl
                 type: string
                 x-kubernetes-validations:
                 - message: mappingTTL must be at most 1h
                   rule: duration(self) <= duration('1h')
               maxAttempts:
                 default: 3
-                description: maxAttempts - предел попыток на один инцидент.
+                description: maxAttempts - threshold of attempts
                 format: int32
                 maximum: 10
                 minimum: 1
                 type: integer
               mode:
                 default: DryRun
-                description: mode - режим работы.
+                description: mode - extent
                 enum:
                 - DryRun
                 - Approval
@@ -108,8 +105,8 @@ spec:
                 type: string
               targetSelector:
                 description: |-
-                  targetSelector - какие Deployment в namespace охватывает политика.
-                  Обязателен, но пустой селектор {} допустим и означает "весь namespace".
+                  targetSelector - which Deployments in namespace are covered by policy.
+                  Required, but empty selector {} is acceptable
                 properties:
                   matchExpressions:
                     description: matchExpressions is a list of label selector requirements.
@@ -156,8 +153,7 @@ spec:
                 x-kubernetes-map-type: atomic
               verifyTimeout:
                 default: 5m
-                description: verifyTimeout - сколько ждать готовности после применения,
-                  потом откат.
+                description: verifyTimeout - awaiting time until update result
                 type: string
             required:
             - allowedPaths
@@ -167,11 +163,11 @@ spec:
             description: status defines the observed state of RemediationPolicy
             properties:
               activeIncidents:
-                description: activeIncidents - сколько инцидентов сейчас открыто.
+                description: activeIncidents - number of active incidents
                 format: int32
                 type: integer
               conditions:
-                description: conditions - например Valid, позже CircuitOpen.
+                description: conditions - default conditions for kubebuilder
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -231,12 +227,11 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               matchedTargets:
-                description: matchedTargets - сколько Deployment подходит под селектор.
+                description: matchedTargets - amount of Deployments matching policy
                 format: int32
                 type: integer
               observedGeneration:
-                description: observedGeneration - какую версию spec оператор уже учёл
-                  (metadata.generation).
+                description: observedGeneration - spec version
                 format: int64
                 type: integer
             type: object
