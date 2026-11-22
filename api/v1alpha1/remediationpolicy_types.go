@@ -21,46 +21,111 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
+// Mode - the extent to which the operator acts independently.
+// +kubebuilder:validation:Enum=DryRun;Approval;Auto
+type Mode string
+
+const (
+	ModeDryRun   Mode = "DryRun"   // only suggests edit
+	ModeApproval Mode = "Approval" // apply after person's confirmation
+	ModeAuto     Mode = "Auto"     // apply independently
+)
+
+// Analyzer - resource that forms edit
+// +kubebuilder:validation:Enum=Rules;External
+type Analyzer string
+
+const (
+	AnalyzerRules    Analyzer = "Rules"
+	AnalyzerExternal Analyzer = "External"
+)
+
+// CircuitBreaker - a safeguard against mass failures.
+type CircuitBreaker struct {
+	// maxActiveIncidents - threshold of concurrent incidents
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	MaxActiveIncidents int32 `json:"maxActiveIncidents,omitempty"`
+}
 
 // RemediationPolicySpec defines the desired state of RemediationPolicy
 type RemediationPolicySpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-	// The following markers will use OpenAPI v3 schema to validate the value
-	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
+	// targetSelector - which Deployments in namespace are covered by policy.
+	// Required, but empty selector {} is acceptable
+	// +required
+	TargetSelector metav1.LabelSelector `json:"targetSelector"`
 
-	// foo is an example field of RemediationPolicy. Edit remediationpolicy_types.go to remove/update
+	// mode - extent
 	// +optional
-	Foo *string `json:"foo,omitempty"`
+	// +kubebuilder:default=DryRun
+	Mode Mode `json:"mode,omitempty"`
+
+	// analyzer - type of analyzer that forms edit
+	// +optional
+	// +kubebuilder:default=Rules
+	Analyzer Analyzer `json:"analyzer,omitempty"`
+
+	// maxAttempts - threshold of attempts
+	// +optional
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10
+	MaxAttempts int32 `json:"maxAttempts,omitempty"`
+
+	// allowedPaths - fields that are acceptable to change
+	// +required
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:XValidation:rule="self.startsWith('/spec/template')",message="path must be inside /spec/template"
+	AllowedPaths []string `json:"allowedPaths"`
+
+	// cooldown - pause between sessions
+	// +optional
+	// +kubebuilder:default="10m"
+	Cooldown *metav1.Duration `json:"cooldown,omitempty"`
+
+	// verifyTimeout - awaiting time until update result
+	// +optional
+	// +kubebuilder:default="5m"
+	VerifyTimeout *metav1.Duration `json:"verifyTimeout,omitempty"`
+
+	// mappingTTL - mapping table ttl
+	// +optional
+	// +kubebuilder:default="10m"
+	// +kubebuilder:validation:XValidation:rule="duration(self) <= duration('1h')",message="mappingTTL must be at most 1h"
+	MappingTTL *metav1.Duration `json:"mappingTTL,omitempty"`
+
+	// circuitBreaker - a safeguard against mass failures.
+	// +optional
+	CircuitBreaker CircuitBreaker `json:"circuitBreaker,omitzero"`
 }
 
 // RemediationPolicyStatus defines the observed state of RemediationPolicy.
 type RemediationPolicyStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
-
-	// conditions represent the current state of the RemediationPolicy resource.
-	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
-	//
-	// Standard condition types include:
-	// - "Available": the resource is fully functional
-	// - "Progressing": the resource is being created or updated
-	// - "Degraded": the resource failed to reach or maintain its desired state
-	//
-	// The status of each condition is one of True, False, or Unknown.
+	// conditions - default conditions for kubebuilder
+	// +optional
 	// +listType=map
 	// +listMapKey=type
-	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// matchedTargets - amount of Deployments matching policy
+	// +optional
+	MatchedTargets int32 `json:"matchedTargets,omitempty"`
+
+	// activeIncidents - number of active incidents
+	// +optional
+	ActiveIncidents int32 `json:"activeIncidents,omitempty"`
+
+	// observedGeneration - spec version
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.spec.mode`
+// +kubebuilder:printcolumn:name="Targets",type=integer,JSONPath=`.status.matchedTargets`
+// +kubebuilder:printcolumn:name="Active",type=integer,JSONPath=`.status.activeIncidents`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // RemediationPolicy is the Schema for the remediationpolicies API
 type RemediationPolicy struct {
