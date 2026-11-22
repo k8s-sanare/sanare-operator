@@ -1,4 +1,4 @@
-module github.com/billy-rubin/sanare-operator
+module github.com/k8s-sanare/sanare-operator
 
 go 1.26.0
 

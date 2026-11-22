@@ -32,7 +32,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
-	remediationv1alpha1 "github.com/billy-rubin/sanare-operator/api/v1alpha1"
+	remediationv1alpha1 "github.com/k8s-sanare/sanare-operator/api/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 

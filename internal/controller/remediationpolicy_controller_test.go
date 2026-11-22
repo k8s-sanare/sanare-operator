@@ -27,7 +27,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	remediationv1alpha1 "github.com/billy-rubin/sanare-operator/api/v1alpha1"
+	remediationv1alpha1 "github.com/k8s-sanare/sanare-operator/api/v1alpha1"
 )
 
 var _ = Describe("RemediationPolicy Controller", func() {

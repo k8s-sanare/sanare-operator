@@ -7,7 +7,7 @@ domain: billy-rubin.dev
 layout:
 - go.kubebuilder.io/v4
 projectName: sanare
-repo: github.com/billy-rubin/sanare-operator
+repo: github.com/k8s-sanare/sanare-operator
 resources:
 - api:
     crdVersion: v1
@@ -16,7 +16,7 @@ resources:
   domain: billy-rubin.dev
   group: remediation
   kind: RemediationPolicy
-  path: github.com/billy-rubin/sanare-operator/api/v1alpha1
+  path: github.com/k8s-sanare/sanare-operator/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
@@ -25,6 +25,6 @@ resources:
   domain: billy-rubin.dev
   group: remediation
   kind: Incident
-  path: github.com/billy-rubin/sanare-operator/api/v1alpha1
+  path: github.com/k8s-sanare/sanare-operator/api/v1alpha1
   version: v1alpha1
 version: "3"
