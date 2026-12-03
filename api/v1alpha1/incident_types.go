@@ -33,22 +33,22 @@ const (
 	ReasonProbeFailure               Reason = "ProbeFailure"
 )
 
-// Phase - current processing phase of Incident
+// IncidentPhase - current processing phase of Incident
 // +kubebuilder:validation:Enum=Detected;Collecting;Sanitizing;Analyzing;Deobfuscating;Validating;AwaitingApproval;Applying;Verifying;Resolved;Failed
-type Phase string
+type IncidentPhase string
 
 const (
-	PhaseDetected         Phase = "Detected"
-	PhaseCollecting       Phase = "Collecting"
-	PhaseSanitizing       Phase = "Sanitizing"
-	PhaseAnalyzing        Phase = "Analyzing"
-	PhaseDeobfuscating    Phase = "Deobfuscating"
-	PhaseValidating       Phase = "Validating"
-	PhaseAwaitingApproval Phase = "AwaitingApproval"
-	PhaseApplying         Phase = "Applying"
-	PhaseVerifying        Phase = "Verifying"
-	PhaseResolved         Phase = "Resolved"
-	PhaseFailed           Phase = "Failed"
+	PhaseDetected         IncidentPhase = "Detected"
+	PhaseCollecting       IncidentPhase = "Collecting"
+	PhaseSanitizing       IncidentPhase = "Sanitizing"
+	PhaseAnalyzing        IncidentPhase = "Analyzing"
+	PhaseValidating       IncidentPhase = "Validating"
+	PhaseAwaitingApproval IncidentPhase = "AwaitingApproval"
+	PhaseApplying         IncidentPhase = "Applying"
+	PhaseVerifying        IncidentPhase = "Verifying"
+	PhaseResolved         IncidentPhase = "Resolved"
+	PhaseFailed           IncidentPhase = "Failed"
+	PhaseSuccess          IncidentPhase = "Success"
 )
 
 // Result - result of processing incident
@@ -98,7 +98,7 @@ type IncidentSpec struct {
 type IncidentStatus struct {
 	// phase - current phase of processing of incident
 	// +optional
-	Phase Phase `json:"phase,omitempty"`
+	Phase IncidentPhase `json:"phase,omitempty"`
 
 	// attempt - current attempt number
 	// +optional

@@ -8,6 +8,23 @@ rules:
   - remediation.billy-rubin.dev
   resources:
   - incidents
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups:
+  - remediation.billy-rubin.dev
+  resources:
+  - incidents/status
+  - remediationpolicies/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - remediation.billy-rubin.dev
+  resources:
   - remediationpolicies
   verbs:
   - create
@@ -20,16 +37,6 @@ rules:
 - apiGroups:
   - remediation.billy-rubin.dev
   resources:
-  - incidents/finalizers
   - remediationpolicies/finalizers
   verbs:
-  - update
-- apiGroups:
-  - remediation.billy-rubin.dev
-  resources:
-  - incidents/status
-  - remediationpolicies/status
-  verbs:
-  - get
-  - patch
   - update

@@ -71,7 +71,7 @@ func testPolicy(name, ns string, created time.Time, sel metav1.LabelSelector) *v
 	}
 }
 
-func testIncident(name, target string, phase v1alpha1.Phase) *v1alpha1.Incident {
+func testIncident(name, target string, phase v1alpha1.IncidentPhase) *v1alpha1.Incident {
 	return &v1alpha1.Incident{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: testNS,
