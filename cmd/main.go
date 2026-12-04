@@ -21,6 +21,7 @@ import (
 	"flag"
 	"os"
 
+	"k8s.io/client-go/kubernetes"
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
@@ -182,13 +183,23 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "remediationpolicy")
 		os.Exit(1)
 	}
-	if err := (&controller.IncidentReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "incident")
+
+	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		setupLog.Error(err, "unable to create clientset")
 		os.Exit(1)
 	}
+	if err := (&controller.IncidentReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Clientset: clientset,
+		Scheme:    mgr.GetScheme(),
+		Contexts:  controller.NewContextStore(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "Incident")
+		os.Exit(1)
+	}
+
 	if err := (&controller.PodReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),

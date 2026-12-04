@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -13,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -23,6 +25,7 @@ import (
 )
 
 const (
+	testIncidentUID       = types.UID("incident-uid")
 	testIncidentName      = "web-abcde"
 	testNamespace         = "default"
 	testPolicyName        = "example-policy"
@@ -40,6 +43,7 @@ func newTestIncident(phase remediationv1alpha1.IncidentPhase) *remediationv1alph
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       testIncidentName,
 			Namespace:  testNamespace,
+			UID:        testIncidentUID,
 			Generation: testGeneration,
 		},
 		Spec: remediationv1alpha1.IncidentSpec{
@@ -92,10 +96,20 @@ func newTestIncidentReconciler(t *testing.T, funcs interceptor.Funcs, objs ...cl
 		WithScheme(scheme).
 		WithObjects(objs...).
 		WithStatusSubresource(&remediationv1alpha1.Incident{}).
+		// The API server supports this field selector natively; the fake client needs an index.
+		WithIndex(&corev1.Event{}, eventInvolvedUIDField, func(obj client.Object) []string {
+			return []string{string(obj.(*corev1.Event).InvolvedObject.UID)}
+		}).
 		WithInterceptorFuncs(funcs).
 		Build()
 
-	return &IncidentReconciler{Client: c, Scheme: scheme}
+	return &IncidentReconciler{
+		Client:    c,
+		APIReader: c,
+		Clientset: kubefake.NewClientset(),
+		Scheme:    scheme,
+		Contexts:  NewContextStore(),
+	}
 }
 
 func reconcileIncident(t *testing.T, r *IncidentReconciler) (ctrl.Result, error) {
@@ -149,8 +163,7 @@ func TestIncidentReconcile_NewIncidentMovesToDetected(t *testing.T) {
 	}
 }
 
-// Each Reconcile performs exactly one transition: "" -> Detected -> Collecting,
-// and the third call is a no-op because Collecting is not implemented yet.
+// Each Reconcile performs exactly one transition and exactly one status write.
 func TestIncidentReconcile_OneTransitionPerCall(t *testing.T) {
 	var funcs interceptor.Funcs
 	writes := countStatusWrites(&funcs)
@@ -163,9 +176,8 @@ func TestIncidentReconcile_OneTransitionPerCall(t *testing.T) {
 	steps := []remediationv1alpha1.IncidentPhase{
 		remediationv1alpha1.PhaseDetected,
 		remediationv1alpha1.PhaseCollecting,
-		remediationv1alpha1.PhaseCollecting,
 	}
-	wantWrites := []int{1, 2, 2}
+	wantWrites := []int{1, 2}
 
 	for i, wantPhase := range steps {
 		if _, err := reconcileIncident(t, r); err != nil {
@@ -185,7 +197,7 @@ func TestIncidentReconcile_NoWriteForStablePhases(t *testing.T) {
 		name  string
 		phase remediationv1alpha1.IncidentPhase
 	}{
-		{name: "collecting is a no-op for now", phase: remediationv1alpha1.PhaseCollecting},
+		{name: "sanitizing is not handled yet", phase: remediationv1alpha1.PhaseSanitizing},
 		{name: "resolved is terminal", phase: remediationv1alpha1.PhaseResolved},
 		{name: "failed is terminal", phase: remediationv1alpha1.PhaseFailed},
 		{name: "unhandled phase is skipped", phase: remediationv1alpha1.PhaseAnalyzing},

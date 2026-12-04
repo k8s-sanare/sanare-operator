@@ -18,7 +18,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -26,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -40,17 +43,29 @@ const (
 	ReasonPolicyNotFound   = "PolicyNotFound"
 	ReasonModeNotSupported = "ModeNotSupported"
 	ReasonTargetNotFound   = "TargetNotFound"
+	ReasonNoFailingPods    = "NoFailingPods"
 )
 
 // IncidentReconciler drives an Incident through its phases.
 // The detector owns spec; this reconciler writes status only.
 type IncidentReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	// APIReader reads directly from the API server, bypassing the cache.
+	APIReader client.Reader
+	// Clientset is needed for pods/log, which controller-runtime's client does not support.
+	Clientset kubernetes.Interface
+	Scheme    *runtime.Scheme
+	// Contexts holds data passed between phases; it is never written to the API.
+	Contexts *ContextStore
 }
 
 // +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=incidents,verbs=get;list;watch
 // +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=incidents/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=remediationpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=deployments;replicasets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
+// +kubebuilder:rbac:groups="",resources=events,verbs=list
 
 // Reconcile performs at most one phase transition per call.
 // Phase handlers mutate incident.Status in memory only; the single
@@ -60,10 +75,15 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	var incident remediationv1alpha1.Incident
 	if err := r.Get(ctx, req.NamespacedName, &incident); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			r.Contexts.Delete(req.NamespacedName)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
 	}
 
 	if isTerminalPhase(incident.Status.Phase) {
+		r.Contexts.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 
@@ -77,6 +97,8 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		result, err = r.handleNew(ctx, &incident)
 	case remediationv1alpha1.PhaseDetected:
 		result, err = r.handleDetected(ctx, &incident)
+	case remediationv1alpha1.PhaseCollecting:
+		result, err = r.handleCollecting(ctx, &incident)
 	default:
 		log.Info("Phase is not handled yet, skipping", "phase", incident.Status.Phase)
 		return ctrl.Result{}, nil
@@ -111,12 +133,8 @@ func (r *IncidentReconciler) handleNew(_ context.Context, incident *remediationv
 	return ctrl.Result{}, nil
 }
 
-// +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=remediationpolicies,verbs=get;list;watch
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
-
 // handleDetected checks that the incident can be remediated: the policy
 // still exists and allows Auto mode, and the target Deployment exists.
-// It mutates incident.Status only; Reconcile performs the single write.
 func (r *IncidentReconciler) handleDetected(ctx context.Context, incident *remediationv1alpha1.Incident) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -155,6 +173,61 @@ func (r *IncidentReconciler) handleDetected(ctx context.Context, incident *remed
 	return ctrl.Result{}, nil
 }
 
+// handleCollecting gathers failure context into the in-memory store.
+// The context is stored before the status write: if the write fails,
+// the next Reconcile collects again and overwrites the entry.
+func (r *IncidentReconciler) handleCollecting(ctx context.Context, incident *remediationv1alpha1.Incident) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	ctx, cancel := context.WithTimeout(ctx, collectTimeout)
+	defer cancel()
+
+	var deployment appsv1.Deployment
+	targetKey := client.ObjectKey{Namespace: incident.Namespace, Name: incident.Spec.TargetRef}
+	if err := r.Get(ctx, targetKey, &deployment); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		log.Info("Target Deployment not found", "deployment", incident.Spec.TargetRef)
+		failIncident(incident, ReasonTargetNotFound,
+			fmt.Sprintf("Deployment %q not found", incident.Spec.TargetRef))
+		return ctrl.Result{}, nil
+	}
+
+	fragments, err := r.collectContext(ctx, &deployment)
+	if errors.Is(err, errNoFailingPods) {
+		log.Info("No failing pods left", "deployment", deployment.Name)
+		failIncident(incident, ReasonNoFailingPods,
+			fmt.Sprintf("Deployment %q has no failing pods", deployment.Name))
+		return ctrl.Result{}, nil
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	r.Contexts.Put(client.ObjectKeyFromObject(incident), IncidentContext{
+		UID:         incident.UID,
+		Attempt:     incident.Status.Attempt,
+		Fragments:   fragments,
+		CollectedAt: time.Now(),
+	})
+	// Only sizes are logged: fragment content is raw data.
+	log.V(1).Info("Context collected", "fragments", len(fragments), "bytes", contextSize(fragments))
+
+	incident.Status.Phase = remediationv1alpha1.PhaseSanitizing
+	return ctrl.Result{}, nil
+}
+
+// SetupWithManager sets up the controller with the Manager.
+// No predicates: status writes do not bump generation, and each phase
+// transition must trigger the next Reconcile through the watch event.
+func (r *IncidentReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&remediationv1alpha1.Incident{}).
+		Named("incident").
+		Complete(r)
+}
+
 // failIncident moves the incident to Failed and records why.
 // resolvedAt stays empty: MTTR is computed for resolved incidents only.
 func failIncident(incident *remediationv1alpha1.Incident, reason, message string) {
@@ -170,14 +243,4 @@ func failIncident(incident *remediationv1alpha1.Incident, reason, message string
 
 func isTerminalPhase(phase remediationv1alpha1.IncidentPhase) bool {
 	return phase == remediationv1alpha1.PhaseResolved || phase == remediationv1alpha1.PhaseFailed
-}
-
-// SetupWithManager sets up the controller with the Manager.
-// No predicates: status writes do not bump generation, and each phase
-// transition must trigger the next Reconcile through the watch event.
-func (r *IncidentReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&remediationv1alpha1.Incident{}).
-		Named("incident").
-		Complete(r)
 }

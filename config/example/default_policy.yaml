@@ -6,7 +6,7 @@ spec:
   targetSelector:
     matchLabels:
       app: nginx
-  mode: DryRun
+  mode: Auto
   analyzer: Rules
   maxAttempts: 5
   allowedPaths:
