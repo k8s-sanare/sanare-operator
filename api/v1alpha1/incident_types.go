@@ -112,6 +112,11 @@ type IncidentStatus struct {
 	// +optional
 	ResolvedAt *metav1.Time `json:"resolvedAt,omitempty"`
 
+	// CompletedAt is set when the incident enters a terminal phase (Resolved or Failed).
+	// The detector counts the Deployment's cooldown from it.
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+
 	// result - processing result.
 	// +optional
 	Result Result `json:"result,omitempty"`

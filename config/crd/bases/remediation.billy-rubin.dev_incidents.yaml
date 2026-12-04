@@ -106,6 +106,12 @@ spec:
                 description: attempt - current attempt number
                 format: int32
                 type: integer
+              completedAt:
+                description: |-
+                  CompletedAt is set when the incident enters a terminal phase (Resolved or Failed).
+                  The detector counts the Deployment's cooldown from it.
+                format: date-time
+                type: string
               conditions:
                 description: conditions - standard conditions for kubectl describe.
                 items:

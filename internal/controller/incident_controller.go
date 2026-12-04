@@ -218,20 +218,14 @@ func (r *IncidentReconciler) handleCollecting(ctx context.Context, incident *rem
 	return ctrl.Result{}, nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
-// No predicates: status writes do not bump generation, and each phase
-// transition must trigger the next Reconcile through the watch event.
-func (r *IncidentReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&remediationv1alpha1.Incident{}).
-		Named("incident").
-		Complete(r)
-}
-
 // failIncident moves the incident to Failed and records why.
 // resolvedAt stays empty: MTTR is computed for resolved incidents only.
+// completedAt is set for every terminal phase: the detector counts the
+// cooldown of the Deployment from it.
 func failIncident(incident *remediationv1alpha1.Incident, reason, message string) {
+	now := metav1.Now()
 	incident.Status.Phase = remediationv1alpha1.PhaseFailed
+	incident.Status.CompletedAt = &now
 	meta.SetStatusCondition(&incident.Status.Conditions, metav1.Condition{
 		Type:               ConditionFailed,
 		Status:             metav1.ConditionTrue,
@@ -243,4 +237,14 @@ func failIncident(incident *remediationv1alpha1.Incident, reason, message string
 
 func isTerminalPhase(phase remediationv1alpha1.IncidentPhase) bool {
 	return phase == remediationv1alpha1.PhaseResolved || phase == remediationv1alpha1.PhaseFailed
+}
+
+// SetupWithManager sets up the controller with the Manager.
+// No predicates: status writes do not bump generation, and each phase
+// transition must trigger the next Reconcile through the watch event.
+func (r *IncidentReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&remediationv1alpha1.Incident{}).
+		Named("incident").
+		Complete(r)
 }

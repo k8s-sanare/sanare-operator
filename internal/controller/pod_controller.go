@@ -2,93 +2,126 @@ package controller
 
 import (
 	"context"
+	"time"
 
-	"github.com/go-logr/logr"
-	"github.com/k8s-sanare/sanare-operator/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+
+	"github.com/k8s-sanare/sanare-operator/api/v1alpha1"
 )
 
+// LabelTarget links an Incident to the name of its target Deployment.
 const LabelTarget = "remediation.billy-rubin.dev/target"
 
+// defaultCooldown matches the CRD default of RemediationPolicy.spec.cooldown.
+// It applies only to policies stored before the default existed.
+const defaultCooldown = 10 * time.Minute
+
+// PodReconciler detects failing pods and creates an Incident for the
+// Deployment that owns them. It writes Incident spec only (ADR 0004).
 type PodReconciler struct {
 	client.Client
+	// APIReader bypasses the cache, so an Incident created moments ago is
+	// visible to deduplication (ADR 0003).
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
+	// Clock provides detectedAt and the cooldown reference time.
+	// A nil Clock means the real clock.
+	Clock clock.PassiveClock
 }
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=replicasets;deployments,verbs=get;list;watch
+// +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=remediationpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=incidents,verbs=get;list;watch;create
+
+// Reconcile creates an Incident for the Deployment of a failing pod unless
+// the Deployment already has an active Incident or is in cooldown after
+// the last one.
 func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
+
 	var pod corev1.Pod
 	if err := r.Get(ctx, req.NamespacedName, &pod); err != nil {
-		if errors.IsNotFound(err) {
-			log.Info("Pod resource not found. Ignoring since object must be deleted")
-			return ctrl.Result{}, nil
-		}
-		log.Error(err, "Failed to get Pod")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	reason, failed := getPodFailureReason(&pod)
+	reason, failed := podFailureReason(&pod)
 	if !failed {
 		return ctrl.Result{}, nil
 	}
 
-	dep, err := r.getOwnerDeployment(ctx, &pod)
+	dep, err := r.ownerDeployment(ctx, &pod)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if dep == nil {
 		return ctrl.Result{}, nil
 	}
-	log.V(1).Info("pod failed", "pod", pod.Name, "deployment", dep.Name, "reason", reason)
+	log = log.WithValues("deployment", dep.Name)
+	log.V(1).Info("Pod failed", "reason", reason)
 
-	policy, err := r.getPolicy(ctx, dep, log)
+	policy, err := r.matchingPolicy(ctx, dep)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if policy == nil {
-		log.V(1).Info("No policy found for given deployment")
+		log.V(1).Info("No policy matches the deployment")
 		return ctrl.Result{}, nil
 	}
 
-	incident, created, err := r.ensureIncident(ctx, dep, policy, reason)
+	incidents, err := r.deploymentIncidents(ctx, dep)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if created {
-		log.Info("incident created", "incident", incident.Name, "deployment", dep.Name,
-			"policy", policy.Name, "reason", reason)
-	} else {
-		log.V(1).Info("active incident already exists", "incident", incident.Name, "deployment", dep.Name)
+	active, lastCompleted := summarizeIncidents(incidents)
+	if active != nil {
+		log.V(1).Info("Active incident already exists", "incident", active.Name)
+		return ctrl.Result{}, nil
 	}
+	if wait := cooldownRemaining(lastCompleted, policyCooldown(policy), r.now()); wait > 0 {
+		log.V(1).Info("Deployment is in cooldown", "remaining", wait.Round(time.Second).String())
+		// Come back when the cooldown ends, even if the pod produces no more events.
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
+
+	incident, err := r.createIncident(ctx, dep, policy, reason)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	log.Info("Incident created", "incident", incident.Name, "policy", policy.Name, "reason", reason)
 	return ctrl.Result{}, nil
 }
 
-func getPodFailureReason(pod *corev1.Pod) (v1alpha1.Reason, bool) {
+func (r *PodReconciler) now() time.Time {
+	if r.Clock == nil {
+		return time.Now()
+	}
+	return r.Clock.Now()
+}
+
+// podFailureReason reports whether the pod is failing and why. Init
+// containers are checked first; a pod being deleted is never failing.
+func podFailureReason(pod *corev1.Pod) (v1alpha1.Reason, bool) {
 	if pod.DeletionTimestamp != nil {
 		return "", false
 	}
-	for _, list := range [][]corev1.ContainerStatus{
+	for _, statuses := range [][]corev1.ContainerStatus{
 		pod.Status.InitContainerStatuses,
 		pod.Status.ContainerStatuses,
 	} {
-		for _, cs := range list {
-			if reason, ok := getContainerFailureReason(cs); ok {
+		for _, cs := range statuses {
+			if reason, ok := containerFailureReason(cs); ok {
 				return reason, true
 			}
 		}
@@ -96,7 +129,10 @@ func getPodFailureReason(pod *corev1.Pod) (v1alpha1.Reason, bool) {
 	return "", false
 }
 
-func getContainerFailureReason(cs corev1.ContainerStatus) (v1alpha1.Reason, bool) {
+// containerFailureReason maps the waiting state of a container to an
+// Incident reason. OOMKilled is reported only while the container is in
+// CrashLoopBackOff.
+func containerFailureReason(cs corev1.ContainerStatus) (v1alpha1.Reason, bool) {
 	if cs.State.Waiting == nil {
 		return "", false
 	}
@@ -114,7 +150,10 @@ func getContainerFailureReason(cs corev1.ContainerStatus) (v1alpha1.Reason, bool
 	return "", false
 }
 
-func (r *PodReconciler) getOwnerDeployment(ctx context.Context, pod *corev1.Pod) (*appsv1.Deployment, error) {
+// ownerDeployment follows Pod -> ReplicaSet -> Deployment controller
+// references. It returns nil without an error if the pod is not managed by
+// a Deployment or an owner no longer exists.
+func (r *PodReconciler) ownerDeployment(ctx context.Context, pod *corev1.Pod) (*appsv1.Deployment, error) {
 	rsRef := metav1.GetControllerOf(pod)
 	if rsRef == nil || rsRef.Kind != "ReplicaSet" {
 		return nil, nil
@@ -123,6 +162,7 @@ func (r *PodReconciler) getOwnerDeployment(ctx context.Context, pod *corev1.Pod)
 	if err := r.Get(ctx, client.ObjectKey{Namespace: pod.Namespace, Name: rsRef.Name}, &rs); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
+
 	depRef := metav1.GetControllerOf(&rs)
 	if depRef == nil || depRef.Kind != "Deployment" {
 		return nil, nil
@@ -134,31 +174,37 @@ func (r *PodReconciler) getOwnerDeployment(ctx context.Context, pod *corev1.Pod)
 	return &dep, nil
 }
 
-// +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=remediationpolicies,verbs=get;list;watch
-func (r *PodReconciler) getPolicy(ctx context.Context, dep *appsv1.Deployment, log logr.Logger) (*v1alpha1.RemediationPolicy, error) {
-	policies := &v1alpha1.RemediationPolicyList{}
-	if err := r.List(ctx, policies, client.InNamespace(dep.Namespace)); err != nil {
+// matchingPolicy returns the policy whose targetSelector matches the pod
+// template labels of the Deployment (ADR 0001). If several match, the oldest
+// wins (ADR 0002). Policies with an invalid selector are skipped.
+func (r *PodReconciler) matchingPolicy(ctx context.Context, dep *appsv1.Deployment) (*v1alpha1.RemediationPolicy, error) {
+	var policies v1alpha1.RemediationPolicyList
+	if err := r.List(ctx, &policies, client.InNamespace(dep.Namespace)); err != nil {
 		return nil, err
 	}
 
-	depTemplateLabels := labels.Set(dep.Spec.Template.Labels)
+	templateLabels := labels.Set(dep.Spec.Template.Labels)
 	var chosen *v1alpha1.RemediationPolicy
-	for _, policy := range policies.Items {
+	for i := range policies.Items {
+		policy := &policies.Items[i]
 		selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.TargetSelector)
 		if err != nil {
-			log.Error(err, "invalid targetSelector, skipping policy", "policy", policy.Name)
+			logf.FromContext(ctx).Error(err, "Invalid targetSelector, skipping policy", "policy", policy.Name)
 			continue
 		}
-		if !selector.Matches(depTemplateLabels) {
+		if !selector.Matches(templateLabels) {
 			continue
 		}
-		if chosen == nil || olderPolicy(&policy, chosen) {
-			chosen = &policy
+		if chosen == nil || olderPolicy(policy, chosen) {
+			chosen = policy
 		}
 	}
 	return chosen, nil
 }
 
+// olderPolicy reports whether a was created before b. Names break ties,
+// because creationTimestamp has second precision and List order from the
+// cache is not guaranteed.
 func olderPolicy(a, b *v1alpha1.RemediationPolicy) bool {
 	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
 		return a.CreationTimestamp.Before(&b.CreationTimestamp)
@@ -166,22 +212,67 @@ func olderPolicy(a, b *v1alpha1.RemediationPolicy) bool {
 	return a.Name < b.Name
 }
 
-// +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=incidents,verbs=get;list;watch;create
+// deploymentIncidents lists all incidents of a Deployment through APIReader.
+func (r *PodReconciler) deploymentIncidents(ctx context.Context, dep *appsv1.Deployment) ([]v1alpha1.Incident, error) {
+	var incidents v1alpha1.IncidentList
+	if err := r.APIReader.List(ctx, &incidents,
+		client.InNamespace(dep.Namespace),
+		client.MatchingLabels{LabelTarget: dep.Name},
+	); err != nil {
+		return nil, err
+	}
+	return incidents.Items, nil
+}
 
-func (r *PodReconciler) ensureIncident(
+// summarizeIncidents returns an active incident, if any, and otherwise the
+// completion time of the most recently finished one (zero if none has
+// finished). An empty phase counts as active: the incident exists but
+// IncidentReconciler has not picked it up yet.
+func summarizeIncidents(incidents []v1alpha1.Incident) (*v1alpha1.Incident, time.Time) {
+	var lastCompleted time.Time
+	for i := range incidents {
+		inc := &incidents[i]
+		if !isTerminalPhase(inc.Status.Phase) {
+			return inc, time.Time{}
+		}
+		if completed := completionTime(inc); completed.After(lastCompleted) {
+			lastCompleted = completed
+		}
+	}
+	return nil, lastCompleted
+}
+
+// completionTime falls back to creationTimestamp for incidents that finished
+// before completedAt was introduced; the fallback only lengthens the cooldown.
+func completionTime(inc *v1alpha1.Incident) time.Time {
+	if inc.Status.CompletedAt != nil {
+		return inc.Status.CompletedAt.Time
+	}
+	return inc.CreationTimestamp.Time
+}
+
+// cooldownRemaining returns how long a Deployment must wait before a new
+// incident, counted from the completion of the last one.
+func cooldownRemaining(lastCompleted time.Time, cooldown time.Duration, now time.Time) time.Duration {
+	if lastCompleted.IsZero() {
+		return 0
+	}
+	return max(0, lastCompleted.Add(cooldown).Sub(now))
+}
+
+func policyCooldown(policy *v1alpha1.RemediationPolicy) time.Duration {
+	if policy.Spec.Cooldown == nil {
+		return defaultCooldown
+	}
+	return policy.Spec.Cooldown.Duration
+}
+
+func (r *PodReconciler) createIncident(
 	ctx context.Context,
 	dep *appsv1.Deployment,
 	policy *v1alpha1.RemediationPolicy,
 	reason v1alpha1.Reason,
-) (*v1alpha1.Incident, bool, error) {
-	active, err := r.activeIncident(ctx, dep)
-	if err != nil {
-		return nil, false, err
-	}
-	if active != nil {
-		return active, false, nil
-	}
-
+) (*v1alpha1.Incident, error) {
 	incident := &v1alpha1.Incident{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName: dep.Name + "-",
@@ -192,43 +283,24 @@ func (r *PodReconciler) ensureIncident(
 			TargetRef:  dep.Name,
 			PolicyRef:  policy.Name,
 			Reason:     reason,
-			DetectedAt: metav1.Now(),
+			DetectedAt: metav1.NewTime(r.now()),
 		},
 	}
 	if err := r.Create(ctx, incident); err != nil {
-		return nil, false, err
-	}
-	return incident, true, nil
-}
-
-// activeIncident возвращает незавершённый Incident для Deployment или nil.
-// Читает через APIReader, чтобы увидеть инцидент, созданный миллисекунды назад.
-func (r *PodReconciler) activeIncident(ctx context.Context, dep *appsv1.Deployment) (*v1alpha1.Incident, error) {
-	var incidents v1alpha1.IncidentList
-	if err := r.APIReader.List(ctx, &incidents,
-		client.InNamespace(dep.Namespace),
-		client.MatchingLabels{LabelTarget: dep.Name},
-	); err != nil {
 		return nil, err
 	}
-	for i := range incidents.Items {
-		inc := &incidents.Items[i]
-		// Пустая фаза — инцидент только создан, IncidentReconciler его ещё не подхватил: тоже активный.
-		if inc.Status.Phase != v1alpha1.PhaseResolved && inc.Status.Phase != v1alpha1.PhaseFailed {
-			return inc, nil
-		}
-	}
-	return nil, nil
+	return incident, nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
+// SetupWithManager sets up the controller with the Manager. Only failing
+// pods reach the queue; deletions are ignored (ADR 0005).
 func (r *PodReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	failing := func(obj client.Object) bool {
 		pod, ok := obj.(*corev1.Pod)
 		if !ok {
 			return false
 		}
-		_, failed := getPodFailureReason(pod)
+		_, failed := podFailureReason(pod)
 		return failed
 	}
 	return ctrl.NewControllerManagedBy(mgr).

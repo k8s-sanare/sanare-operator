@@ -424,3 +424,13 @@ func TestIncidentReconcile_StatusUpdateErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestFailIncidentSetsCompletedAt(t *testing.T) {
+	inc := newTestIncident(remediationv1alpha1.PhaseDetected)
+
+	failIncident(inc, ReasonTargetNotFound, "gone")
+
+	if inc.Status.CompletedAt == nil {
+		t.Fatal("completedAt is not set")
+	}
+}

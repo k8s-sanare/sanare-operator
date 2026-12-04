@@ -166,7 +166,7 @@ func (r *IncidentReconciler) failingPods(
 		if _, ok := owners[ref.UID]; !ok {
 			continue
 		}
-		if _, failed := getPodFailureReason(pod); failed {
+		if _, failed := podFailureReason(pod); failed {
 			pods = append(pods, *pod)
 		}
 	}
@@ -307,7 +307,7 @@ func (r *IncidentReconciler) logFragments(ctx context.Context, pod *corev1.Pod) 
 		pod.Status.ContainerStatuses,
 	} {
 		for _, cs := range statuses {
-			if _, failed := getContainerFailureReason(cs); !failed {
+			if _, failed := containerFailureReason(cs); !failed {
 				continue
 			}
 			previous, ok := logSource(cs)
