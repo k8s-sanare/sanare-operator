@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	remediationv1alpha1 "github.com/k8s-sanare/sanare-operator/api/v1alpha1"
+	"github.com/k8s-sanare/sanare-operator/internal/sanitizer"
 )
 
 const (
@@ -114,7 +116,7 @@ func newCollectingIncident() *remediationv1alpha1.Incident {
 	return inc
 }
 
-func fragmentIDs(fragments []Fragment) []string {
+func fragmentIDs(fragments []sanitizer.Fragment) []string {
 	ids := make([]string, 0, len(fragments))
 	for _, f := range fragments {
 		ids = append(ids, f.ID)
@@ -122,13 +124,15 @@ func fragmentIDs(fragments []Fragment) []string {
 	return ids
 }
 
-func findFragment(fragments []Fragment, id string) (Fragment, bool) {
+func findFragment(t *testing.T, fragments []sanitizer.Fragment, id string) sanitizer.Fragment {
+	t.Helper()
 	for _, f := range fragments {
 		if f.ID == id {
-			return f, true
+			return f
 		}
 	}
-	return Fragment{}, false
+	t.Fatalf("no fragment %q among %v", id, fragmentIDs(fragments))
+	return sanitizer.Fragment{}
 }
 
 func storedContext(t *testing.T, r *IncidentReconciler) IncidentContext {
@@ -142,6 +146,11 @@ func storedContext(t *testing.T, r *IncidentReconciler) IncidentContext {
 
 func TestIncidentReconcile_CollectingImagePull(t *testing.T) {
 	dep := newCollectDeployment()
+	dep.Status.Conditions = []appsv1.DeploymentCondition{{
+		Type:   appsv1.DeploymentProgressing,
+		Status: corev1.ConditionFalse,
+		Reason: "ProgressDeadlineExceeded",
+	}}
 	oldRS := newCollectReplicaSet(dep, testOldRSName, testOldRSUID, "1", testOldImage)
 	newRS := newCollectReplicaSet(dep, testNewRSName, testNewRSUID, "2", testBrokenImage)
 	pod := newCollectPod(newRS, waitingState("ImagePullBackOff"), 0)
@@ -157,7 +166,7 @@ func TestIncidentReconcile_CollectingImagePull(t *testing.T) {
 	)
 
 	if _, err := reconcileIncident(t, r); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("Reconcile() error = %v", err)
 	}
 	if *writes != 1 {
 		t.Errorf("status writes = %d, want 1", *writes)
@@ -166,35 +175,88 @@ func TestIncidentReconcile_CollectingImagePull(t *testing.T) {
 		t.Fatalf("phase = %q, want %q", got, remediationv1alpha1.PhaseSanitizing)
 	}
 
-	fragments := storedContext(t, r).Fragments
+	fragments := storedContext(t, r).Raw
 	wantIDs := []string{
-		"deployment/" + testDeploymentName,
-		"replicaset/" + testNewRSName,
-		"replicaset/" + testOldRSName,
-		"pod/" + testPodName + "/status",
-		"pod/" + testPodName + "/events",
+		"deployment",
+		"deployment/conditions",
+		"replicaset/0",
+		"replicaset/1",
+		"pod/0/status",
+		"pod/0/events",
 	}
 	if got := fragmentIDs(fragments); strings.Join(got, ",") != strings.Join(wantIDs, ",") {
 		t.Fatalf("fragment IDs = %v, want %v", got, wantIDs)
 	}
 
-	// The rules analyzer takes the image of the previous revision from the context.
-	oldRSFragment, _ := findFragment(fragments, "replicaset/"+testOldRSName)
-	if !bytes.Contains(oldRSFragment.Content, []byte(testOldImage)) {
-		t.Errorf("previous revision fragment does not contain %q: %s", testOldImage, oldRSFragment.Content)
-	}
+	t.Run("IDs are valid and carry no names", func(t *testing.T) {
+		names := []string{testDeploymentName, testOldRSName, testNewRSName, testPodName, testContainerName}
+		for _, f := range fragments {
+			if err := sanitizer.ValidateID(f.ID); err != nil {
+				t.Errorf("ValidateID(%q) error = %v", f.ID, err)
+			}
+			for _, name := range names {
+				if strings.Contains(f.ID, name) {
+					t.Errorf("fragment ID %q contains name %q", f.ID, name)
+				}
+			}
+		}
+	})
 
-	events, _ := findFragment(fragments, "pod/"+testPodName+"/events")
-	lines := strings.Split(strings.TrimSpace(string(events.Content)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("event lines = %d, want 2: %q", len(lines), events.Content)
-	}
-	if !strings.Contains(lines[0], "Failed to pull image") || !strings.Contains(lines[1], "Error: ImagePullBackOff") {
-		t.Errorf("events are not in chronological order: %q", lines)
-	}
-	if bytes.Contains(events.Content, []byte("unrelated")) {
-		t.Errorf("events of another object leaked into the fragment: %q", events.Content)
-	}
+	t.Run("manifest is a Deployment without status", func(t *testing.T) {
+		f := findFragment(t, fragments, "deployment")
+		if f.Kind != sanitizer.FragmentKindManifest {
+			t.Errorf("kind = %s, want %s", f.Kind, sanitizer.FragmentKindManifest)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(f.Content, &fields); err != nil {
+			t.Fatalf("unmarshal manifest: %v", err)
+		}
+		if _, ok := fields["status"]; ok {
+			t.Errorf("manifest has a status field: %s", f.Content)
+		}
+		var got appsv1.Deployment
+		if err := json.Unmarshal(f.Content, &got); err != nil {
+			t.Fatalf("unmarshal Deployment: %v", err)
+		}
+		if image := got.Spec.Template.Spec.Containers[0].Image; image != testBrokenImage {
+			t.Errorf("image = %q, want %q", image, testBrokenImage)
+		}
+	})
+
+	t.Run("previous revision keeps the old image", func(t *testing.T) {
+		// The rules analyzer takes the image of the previous revision from the context.
+		f := findFragment(t, fragments, "replicaset/1")
+		var got replicaSetView
+		if err := json.Unmarshal(f.Content, &got); err != nil {
+			t.Fatalf("unmarshal replicaset: %v", err)
+		}
+		if got.Revision != 1 || got.Template.Spec.Containers[0].Image != testOldImage {
+			t.Errorf("replicaset/1 = revision %d image %q, want 1 %q",
+				got.Revision, got.Template.Spec.Containers[0].Image, testOldImage)
+		}
+	})
+
+	t.Run("pod status is a PodStatus", func(t *testing.T) {
+		f := findFragment(t, fragments, "pod/0/status")
+		var got corev1.PodStatus
+		if err := json.Unmarshal(f.Content, &got); err != nil {
+			t.Fatalf("unmarshal PodStatus: %v", err)
+		}
+		if w := got.ContainerStatuses[0].State.Waiting; w == nil || w.Reason != "ImagePullBackOff" {
+			t.Errorf("waiting state = %+v, want ImagePullBackOff", w)
+		}
+	})
+
+	t.Run("events are a JSON array of the pod's events in order", func(t *testing.T) {
+		f := findFragment(t, fragments, "pod/0/events")
+		var got []corev1.Event
+		if err := json.Unmarshal(f.Content, &got); err != nil {
+			t.Fatalf("unmarshal events: %v", err)
+		}
+		if len(got) != 2 || got[0].Message != "Failed to pull image" || got[1].Message != "Error: ImagePullBackOff" {
+			t.Errorf("events = %+v, want the two pod events in chronological order", got)
+		}
+	})
 }
 
 func TestIncidentReconcile_CollectingCrashLoopReadsPreviousLogs(t *testing.T) {
@@ -205,16 +267,12 @@ func TestIncidentReconcile_CollectingCrashLoopReadsPreviousLogs(t *testing.T) {
 	r := newTestIncidentReconciler(t, interceptor.Funcs{}, newCollectingIncident(), dep, rs, pod)
 
 	if _, err := reconcileIncident(t, r); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("Reconcile() error = %v", err)
 	}
 
-	logID := "pod/" + testPodName + "/" + testContainerName + "/log/previous"
-	f, ok := findFragment(storedContext(t, r).Fragments, logID)
-	if !ok {
-		t.Fatalf("no fragment %q", logID)
-	}
-	if f.Kind != FragmentKindLog || string(f.Content) != testFakeLogs {
-		t.Errorf("log fragment = {%s %q}, want {%s %q}", f.Kind, f.Content, FragmentKindLog, testFakeLogs)
+	f := findFragment(t, storedContext(t, r).Raw, "pod/0/container/0/log/previous")
+	if f.Kind != sanitizer.FragmentKindLog || string(f.Content) != testFakeLogs {
+		t.Errorf("log fragment = {%s %q}, want {%s %q}", f.Kind, f.Content, sanitizer.FragmentKindLog, testFakeLogs)
 	}
 }
 
@@ -292,12 +350,13 @@ func TestDeploymentFragmentTrimsMetadata(t *testing.T) {
 		"team":                             "payments",
 	}
 	dep.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kubectl", Operation: metav1.ManagedFieldsOperationApply}}
+	dep.Status.Replicas = 2
 
 	f, err := deploymentFragment(dep)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	for _, forbidden := range []string{"managedFields", "last-applied-configuration", "inline-secret"} {
+	for _, forbidden := range []string{"managedFields", "last-applied-configuration", "inline-secret", `"status"`} {
 		if bytes.Contains(f.Content, []byte(forbidden)) {
 			t.Errorf("fragment contains %q: %s", forbidden, f.Content)
 		}
@@ -335,14 +394,14 @@ func TestLogSource(t *testing.T) {
 
 func TestApplyBudget(t *testing.T) {
 	t.Run("fragment count", func(t *testing.T) {
-		fragments := make([]Fragment, maxFragments+5)
-		if got := len(applyBudget(fragments)); got != maxFragments {
-			t.Errorf("kept %d fragments, want %d", got, maxFragments)
+		fragments := make([]sanitizer.Fragment, sanitizer.MaxFragments+5)
+		if got := len(applyBudget(fragments)); got != sanitizer.MaxFragments {
+			t.Errorf("kept %d fragments, want %d", got, sanitizer.MaxFragments)
 		}
 	})
 
 	t.Run("bytes", func(t *testing.T) {
-		fragments := []Fragment{
+		fragments := []sanitizer.Fragment{
 			{ID: "manifest", Content: make([]byte, maxContextBytes-10)},
 			{ID: "big-log", Content: make([]byte, 100)},
 			{ID: "small-log", Content: make([]byte, 5)},
@@ -357,7 +416,7 @@ func TestApplyBudget(t *testing.T) {
 
 func TestContextStore(t *testing.T) {
 	s := NewContextStore()
-	s.Put(testIncidentKey, IncidentContext{UID: testIncidentUID, Attempt: 1, Fragments: []Fragment{{ID: "a"}}})
+	s.Put(testIncidentKey, IncidentContext{UID: testIncidentUID, Attempt: 1, Raw: []sanitizer.Fragment{{ID: "a"}}})
 
 	if _, ok := s.Get(testIncidentKey, testIncidentUID, 1); !ok {
 		t.Errorf("Get with matching UID and attempt returned nothing")

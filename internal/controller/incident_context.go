@@ -5,35 +5,21 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/k8s-sanare/sanare-operator/internal/sanitizer"
 )
-
-// FragmentKind mirrors the fragment kinds of the sanitizer contract
-// (sanare.sanitizer.v1alpha1). Only the kinds the operator produces are listed.
-// Secrets and ConfigMaps TODO
-type FragmentKind string
-
-const (
-	FragmentKindLog      FragmentKind = "LOG"
-	FragmentKindEvent    FragmentKind = "EVENT"
-	FragmentKindManifest FragmentKind = "MANIFEST"
-	FragmentKindStatus   FragmentKind = "STATUS"
-)
-
-// Fragment is one piece of failure context. Content is raw data and must
-// never be written to status, Events or operator logs.
-type Fragment struct {
-	Kind    FragmentKind
-	ID      string
-	Content []byte
-}
 
 // IncidentContext is the data passed between phases of one attempt.
 // It lives in operator memory only and is lost on restart; phases that
 // need it fall back to Collecting when it is missing.
 type IncidentContext struct {
-	UID         types.UID
-	Attempt     int32
-	Fragments   []Fragment
+	UID     types.UID
+	Attempt int32
+	// Raw is the collected context. It is dropped as soon as Sanitized is set:
+	// raw data must not live longer than needed.
+	Raw []sanitizer.Fragment
+	// Sanitized is the only form of the context the analyzer may receive.
+	Sanitized   []sanitizer.SanitizedFragment
 	CollectedAt time.Time
 }
 

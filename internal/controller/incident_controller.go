@@ -89,9 +89,10 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	orig := incident.Status.DeepCopy()
 
-	var result ctrl.Result
-	var err error
-
+	var (
+		result ctrl.Result
+		err    error
+	)
 	switch incident.Status.Phase {
 	case "":
 		result, err = r.handleNew(ctx, &incident)
@@ -112,14 +113,14 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	incident.Status.ObservedGeneration = incident.Generation
-	if updateErr := r.Status().Update(ctx, &incident); updateErr != nil {
-		if apierrors.IsConflict(updateErr) {
+	if err := r.Status().Update(ctx, &incident); err != nil {
+		if apierrors.IsConflict(err) {
 			// The object has a newer resourceVersion than our copy, so a watch
-			// event for it is already queued or on its way
+			// event for it is already queued or on its way.
 			log.V(1).Info("Conflict on status update, waiting for the next event")
 			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, updateErr
+		return ctrl.Result{}, err
 	}
 
 	log.Info("Phase transition", "from", orig.Phase, "to", incident.Status.Phase)
@@ -208,7 +209,7 @@ func (r *IncidentReconciler) handleCollecting(ctx context.Context, incident *rem
 	r.Contexts.Put(client.ObjectKeyFromObject(incident), IncidentContext{
 		UID:         incident.UID,
 		Attempt:     incident.Status.Attempt,
-		Fragments:   fragments,
+		Raw:         fragments,
 		CollectedAt: time.Now(),
 	})
 	// Only sizes are logged: fragment content is raw data.

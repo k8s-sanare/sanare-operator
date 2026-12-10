@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +17,8 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/k8s-sanare/sanare-operator/internal/sanitizer"
 )
 
 const (
@@ -29,9 +30,8 @@ const (
 	logTailLines         = int64(200)
 	logLimitBytes        = int64(64 << 10)
 
-	// Limits of one Sanitize request are 64 fragments and 4 MiB;
-	// the byte budget leaves room for the request envelope.
-	maxFragments    = 64
+	// A Sanitize request is limited to 4 MiB; the byte budget leaves room
+	// for the request envelope.
 	maxContextBytes = 3 << 20
 
 	revisionAnnotation    = "deployment.kubernetes.io/revision"
@@ -40,10 +40,30 @@ const (
 
 var errNoFailingPods = errors.New("no failing pods")
 
-// collectContext gathers failure context of a Deployment. Manifests and pod
-// statuses are required; events and logs are best-effort. Fragments are
-// ordered so that logs come last and are the first to be dropped by the budget.
-func (r *IncidentReconciler) collectContext(ctx context.Context, dep *appsv1.Deployment) ([]Fragment, error) {
+// Fragment IDs are opaque positions, never object or container names: the
+// sanitizer does not process IDs, so anything put in them bypasses it.
+const (
+	idDeployment           = "deployment"
+	idDeploymentConditions = "deployment/conditions"
+	idDeploymentEvents     = "deployment/events"
+)
+
+func replicaSetID(i int) string { return fmt.Sprintf("replicaset/%d", i) }
+func podStatusID(i int) string  { return fmt.Sprintf("pod/%d/status", i) }
+func podEventsID(i int) string  { return fmt.Sprintf("pod/%d/events", i) }
+func containerLogID(pod int, group string, container int, previous bool) string {
+	id := fmt.Sprintf("pod/%d/%s/%d/log", pod, group, container)
+	if previous {
+		id += "/previous"
+	}
+	return id
+}
+
+// collectContext gathers failure context of a Deployment in the formats of
+// the sanitizer contract. Manifests and pod statuses are required; events and
+// logs are best-effort. Fragments are ordered so that logs come last and are
+// the first to be dropped by the budget.
+func (r *IncidentReconciler) collectContext(ctx context.Context, dep *appsv1.Deployment) ([]sanitizer.Fragment, error) {
 	selector, err := metav1.LabelSelectorAsSelector(dep.Spec.Selector)
 	if err != nil {
 		return nil, fmt.Errorf("deployment selector: %w", err)
@@ -61,7 +81,7 @@ func (r *IncidentReconciler) collectContext(ctx context.Context, dep *appsv1.Dep
 		return nil, errNoFailingPods
 	}
 
-	fragments := make([]Fragment, 0, maxFragments)
+	fragments := make([]sanitizer.Fragment, 0, sanitizer.MaxFragments)
 
 	depFragment, err := deploymentFragment(dep)
 	if err != nil {
@@ -69,11 +89,19 @@ func (r *IncidentReconciler) collectContext(ctx context.Context, dep *appsv1.Dep
 	}
 	fragments = append(fragments, depFragment)
 
+	if len(dep.Status.Conditions) > 0 {
+		condFragment, condErr := jsonFragment(sanitizer.FragmentKindJSON, idDeploymentConditions, dep.Status.Conditions)
+		if condErr != nil {
+			return nil, condErr
+		}
+		fragments = append(fragments, condFragment)
+	}
+
 	for i := range replicaSets {
 		if i > maxPreviousRevisions {
 			break
 		}
-		rsFragment, rsErr := replicaSetFragment(&replicaSets[i])
+		rsFragment, rsErr := replicaSetFragment(replicaSetID(i), &replicaSets[i])
 		if rsErr != nil {
 			return nil, rsErr
 		}
@@ -81,20 +109,20 @@ func (r *IncidentReconciler) collectContext(ctx context.Context, dep *appsv1.Dep
 	}
 
 	for i := range pods {
-		psFragment, psErr := podStatusFragment(&pods[i])
+		psFragment, psErr := jsonFragment(sanitizer.FragmentKindStatus, podStatusID(i), pods[i].Status)
 		if psErr != nil {
 			return nil, psErr
 		}
 		fragments = append(fragments, psFragment)
 	}
 
-	fragments = r.appendEvents(ctx, fragments, "deployment/"+dep.Name+"/events", dep.Namespace, dep.UID)
+	fragments = r.appendEvents(ctx, fragments, idDeploymentEvents, dep.Namespace, dep.UID)
 	for i := range pods {
-		fragments = r.appendEvents(ctx, fragments, "pod/"+pods[i].Name+"/events", pods[i].Namespace, pods[i].UID)
+		fragments = r.appendEvents(ctx, fragments, podEventsID(i), pods[i].Namespace, pods[i].UID)
 	}
 
 	for i := range pods {
-		fragments = append(fragments, r.logFragments(ctx, &pods[i])...)
+		fragments = append(fragments, r.logFragments(ctx, i, &pods[i])...)
 	}
 
 	return applyBudget(fragments), nil
@@ -185,61 +213,56 @@ func trimObjectMeta(m *metav1.ObjectMeta) {
 	delete(m.Annotations, corev1.LastAppliedConfigAnnotation)
 }
 
-func deploymentFragment(dep *appsv1.Deployment) (Fragment, error) {
-	d := dep.DeepCopy()
-	d.TypeMeta = metav1.TypeMeta{APIVersion: appsv1.SchemeGroupVersion.String(), Kind: "Deployment"}
-	trimObjectMeta(&d.ObjectMeta)
-	return jsonFragment(FragmentKindManifest, "deployment/"+d.Name, d)
+// deploymentManifest is a Deployment without status, as the contract
+// requires for FragmentKindManifest. A dedicated type is needed because
+// encoding/json does not omit the empty DeploymentStatus struct.
+type deploymentManifest struct {
+	metav1.TypeMeta `json:",inline"`
+	Metadata        metav1.ObjectMeta     `json:"metadata"`
+	Spec            appsv1.DeploymentSpec `json:"spec"`
 }
 
+func deploymentFragment(dep *appsv1.Deployment) (sanitizer.Fragment, error) {
+	manifest := deploymentManifest{
+		TypeMeta: metav1.TypeMeta{APIVersion: appsv1.SchemeGroupVersion.String(), Kind: "Deployment"},
+		Metadata: *dep.ObjectMeta.DeepCopy(),
+		Spec:     *dep.Spec.DeepCopy(),
+	}
+	trimObjectMeta(&manifest.Metadata)
+	return jsonFragment(sanitizer.FragmentKindManifest, idDeployment, manifest)
+}
+
+// replicaSetView is not a Deployment, so it is sent as FragmentKindJSON.
+// The name is left out: the revision is what the analyzer needs.
 type replicaSetView struct {
-	Name     string                 `json:"name"`
 	Revision int64                  `json:"revision"`
 	Template corev1.PodTemplateSpec `json:"template"`
 }
 
-func replicaSetFragment(rs *appsv1.ReplicaSet) (Fragment, error) {
+func replicaSetFragment(id string, rs *appsv1.ReplicaSet) (sanitizer.Fragment, error) {
 	view := replicaSetView{
-		Name:     rs.Name,
 		Revision: replicaSetRevision(rs),
 		Template: rs.Spec.Template,
 	}
-	return jsonFragment(FragmentKindManifest, "replicaset/"+rs.Name, view)
+	return jsonFragment(sanitizer.FragmentKindJSON, id, view)
 }
 
-type podStatusView struct {
-	Name                  string                   `json:"name"`
-	Phase                 corev1.PodPhase          `json:"phase"`
-	InitContainerStatuses []corev1.ContainerStatus `json:"initContainerStatuses,omitempty"`
-	ContainerStatuses     []corev1.ContainerStatus `json:"containerStatuses,omitempty"`
-}
-
-func podStatusFragment(pod *corev1.Pod) (Fragment, error) {
-	view := podStatusView{
-		Name:                  pod.Name,
-		Phase:                 pod.Status.Phase,
-		InitContainerStatuses: pod.Status.InitContainerStatuses,
-		ContainerStatuses:     pod.Status.ContainerStatuses,
-	}
-	return jsonFragment(FragmentKindStatus, "pod/"+pod.Name+"/status", view)
-}
-
-func jsonFragment(kind FragmentKind, id string, v any) (Fragment, error) {
+func jsonFragment(kind sanitizer.FragmentKind, id string, v any) (sanitizer.Fragment, error) {
 	content, err := json.Marshal(v)
 	if err != nil {
-		return Fragment{}, fmt.Errorf("marshal %s: %w", id, err)
+		return sanitizer.Fragment{}, fmt.Errorf("marshal %s: %w", id, err)
 	}
-	return Fragment{Kind: kind, ID: id, Content: content}, nil
+	return sanitizer.Fragment{ID: id, Kind: kind, Content: content}, nil
 }
 
 // appendEvents adds the events fragment of one object, if there are any.
 // Events are best-effort: a read error is logged and skipped.
 func (r *IncidentReconciler) appendEvents(
 	ctx context.Context,
-	fragments []Fragment,
+	fragments []sanitizer.Fragment,
 	id, namespace string,
 	uid types.UID,
-) []Fragment {
+) []sanitizer.Fragment {
 	events, err := r.eventFragments(ctx, id, namespace, uid)
 	if err != nil {
 		logf.FromContext(ctx).V(1).Info("Skipping events", "fragment", id, "error", err.Error())
@@ -250,9 +273,10 @@ func (r *IncidentReconciler) appendEvents(
 
 // eventFragments reads events of one object directly from the API server:
 // a cluster-wide Event informer is expensive, and the field selector is
-// evaluated server-side. It returns one fragment, or none if the object
-// has no events.
-func (r *IncidentReconciler) eventFragments(ctx context.Context, id, namespace string, uid types.UID) ([]Fragment, error) {
+// evaluated server-side. It returns one FragmentKindEvent fragment with a
+// JSON array of the latest events in chronological order, or none if the
+// object has no events.
+func (r *IncidentReconciler) eventFragments(ctx context.Context, id, namespace string, uid types.UID) ([]sanitizer.Fragment, error) {
 	var list corev1.EventList
 	if err := r.APIReader.List(ctx, &list,
 		client.InNamespace(namespace),
@@ -275,14 +299,15 @@ func (r *IncidentReconciler) eventFragments(ctx context.Context, id, namespace s
 	if len(events) > maxEventsPerObject {
 		events = events[len(events)-maxEventsPerObject:]
 	}
-
-	var b bytes.Buffer
 	for i := range events {
-		e := &events[i]
-		fmt.Fprintf(&b, "%s %s %s x%d: %s\n",
-			eventTimestamp(e).UTC().Format(time.RFC3339), e.Type, e.Reason, max(e.Count, 1), e.Message)
+		events[i].ManagedFields = nil
 	}
-	return []Fragment{{Kind: FragmentKindEvent, ID: id, Content: b.Bytes()}}, nil
+
+	f, err := jsonFragment(sanitizer.FragmentKindEvent, id, events)
+	if err != nil {
+		return nil, err
+	}
+	return []sanitizer.Fragment{f}, nil
 }
 
 func eventTimestamp(e *corev1.Event) time.Time {
@@ -296,46 +321,55 @@ func eventTimestamp(e *corev1.Event) time.Time {
 	}
 }
 
-// logFragments reads logs of failing containers. Errors are skipped:
-// a container that never started (e.g. image pull failure) has no logs.
-func (r *IncidentReconciler) logFragments(ctx context.Context, pod *corev1.Pod) []Fragment {
+// logFragments reads logs of failing containers of the pod with index
+// podIndex. Errors are skipped: a container that never started (e.g. image
+// pull failure) has no logs.
+func (r *IncidentReconciler) logFragments(ctx context.Context, podIndex int, pod *corev1.Pod) []sanitizer.Fragment {
+	fragments := r.containerLogFragments(ctx, podIndex, pod, "init", pod.Status.InitContainerStatuses)
+	return append(fragments, r.containerLogFragments(ctx, podIndex, pod, "container", pod.Status.ContainerStatuses)...)
+}
+
+// containerLogFragments reads logs of failing containers from one status
+// list; group names the list in fragment IDs.
+func (r *IncidentReconciler) containerLogFragments(
+	ctx context.Context,
+	podIndex int,
+	pod *corev1.Pod,
+	group string,
+	statuses []corev1.ContainerStatus,
+) []sanitizer.Fragment {
 	log := logf.FromContext(ctx)
 
-	var fragments []Fragment
-	for _, statuses := range [][]corev1.ContainerStatus{
-		pod.Status.InitContainerStatuses,
-		pod.Status.ContainerStatuses,
-	} {
-		for _, cs := range statuses {
-			if _, failed := containerFailureReason(cs); !failed {
-				continue
-			}
-			previous, ok := logSource(cs)
-			if !ok {
-				continue
-			}
-
-			opts := &corev1.PodLogOptions{
-				Container:  cs.Name,
-				Previous:   previous,
-				TailLines:  ptr.To(logTailLines),
-				LimitBytes: ptr.To(logLimitBytes),
-			}
-			raw, err := r.Clientset.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, opts).DoRaw(ctx)
-			if err != nil {
-				log.V(1).Info("Skipping container logs", "pod", pod.Name, "container", cs.Name, "error", err.Error())
-				continue
-			}
-			if len(raw) == 0 {
-				continue
-			}
-
-			id := "pod/" + pod.Name + "/" + cs.Name + "/log"
-			if previous {
-				id += "/previous"
-			}
-			fragments = append(fragments, Fragment{Kind: FragmentKindLog, ID: id, Content: raw})
+	var fragments []sanitizer.Fragment
+	for i, cs := range statuses {
+		if _, failed := containerFailureReason(cs); !failed {
+			continue
 		}
+		previous, ok := logSource(cs)
+		if !ok {
+			continue
+		}
+
+		opts := &corev1.PodLogOptions{
+			Container:  cs.Name,
+			Previous:   previous,
+			TailLines:  ptr.To(logTailLines),
+			LimitBytes: ptr.To(logLimitBytes),
+		}
+		raw, err := r.Clientset.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, opts).DoRaw(ctx)
+		if err != nil {
+			log.V(1).Info("Skipping container logs", "pod", pod.Name, "container", cs.Name, "error", err.Error())
+			continue
+		}
+		if len(raw) == 0 {
+			continue
+		}
+
+		fragments = append(fragments, sanitizer.Fragment{
+			ID:      containerLogID(podIndex, group, i, previous),
+			Kind:    sanitizer.FragmentKindLog,
+			Content: raw,
+		})
 	}
 	return fragments
 }
@@ -356,11 +390,11 @@ func logSource(cs corev1.ContainerStatus) (previous bool, ok bool) {
 // applyBudget keeps fragments in order while they fit into the limits.
 // A fragment that does not fit is skipped, so smaller ones after it may
 // still be kept.
-func applyBudget(fragments []Fragment) []Fragment {
-	kept := make([]Fragment, 0, min(len(fragments), maxFragments))
+func applyBudget(fragments []sanitizer.Fragment) []sanitizer.Fragment {
+	kept := make([]sanitizer.Fragment, 0, min(len(fragments), sanitizer.MaxFragments))
 	total := 0
 	for _, f := range fragments {
-		if len(kept) == maxFragments {
+		if len(kept) == sanitizer.MaxFragments {
 			break
 		}
 		if total+len(f.Content) > maxContextBytes {
@@ -372,7 +406,7 @@ func applyBudget(fragments []Fragment) []Fragment {
 	return kept
 }
 
-func contextSize(fragments []Fragment) int {
+func contextSize(fragments []sanitizer.Fragment) int {
 	total := 0
 	for _, f := range fragments {
 		total += len(f.Content)
