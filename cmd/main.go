@@ -21,7 +21,10 @@ import (
 	"flag"
 	"os"
 
+	"github.com/k8s-sanare/sanare-operator/internal/sanitizer"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/utils/clock"
+
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
@@ -194,6 +197,8 @@ func main() {
 		APIReader: mgr.GetAPIReader(),
 		Clientset: clientset,
 		Scheme:    mgr.GetScheme(),
+		Sanitizer: &sanitizer.Passthrough{},
+		Clock:     clock.RealClock{},
 		Contexts:  controller.NewContextStore(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Incident")

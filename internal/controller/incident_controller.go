@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -29,21 +30,39 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	remediationv1alpha1 "github.com/k8s-sanare/sanare-operator/api/v1alpha1"
+	"github.com/k8s-sanare/sanare-operator/internal/sanitizer"
 )
 
-// Condition and reasons for terminal failures before any remediation attempt.
+// Condition and reasons for terminal failures.
 const (
 	ConditionFailed = "Failed"
 
-	ReasonPolicyNotFound   = "PolicyNotFound"
-	ReasonModeNotSupported = "ModeNotSupported"
-	ReasonTargetNotFound   = "TargetNotFound"
-	ReasonNoFailingPods    = "NoFailingPods"
+	ReasonPolicyNotFound       = "PolicyNotFound"
+	ReasonModeNotSupported     = "ModeNotSupported"
+	ReasonTargetNotFound       = "TargetNotFound"
+	ReasonNoFailingPods        = "NoFailingPods"
+	ReasonSanitizerRejected    = "SanitizerRejected"
+	ReasonSanitizerUnavailable = "SanitizerUnavailable"
+)
+
+const (
+	// sanitizerCallTimeout bounds one call to the sanitizer (contract).
+	sanitizerCallTimeout = 10 * time.Second
+	// sanitizeDeadline is how long an incident may stay in Sanitizing while
+	// the sanitizer fails; then it is Failed (contract).
+	sanitizeDeadline = 5 * time.Minute
+	// sanitizeRetryInterval is the pause between Sanitize retries. A fixed
+	// RequeueAfter keeps retries predictable within sanitizeDeadline, unlike
+	// the exponential backoff of a returned error.
+	sanitizeRetryInterval = 15 * time.Second
+	// defaultMappingTTL matches the CRD default of RemediationPolicy.spec.mappingTTL.
+	defaultMappingTTL = 10 * time.Minute
 )
 
 // IncidentReconciler drives an Incident through its phases.
@@ -57,6 +76,11 @@ type IncidentReconciler struct {
 	Scheme    *runtime.Scheme
 	// Contexts holds data passed between phases; it is never written to the API.
 	Contexts *ContextStore
+	// Sanitizer is the only way collected context leaves the operator.
+	Sanitizer sanitizer.Client
+	// Clock provides phase transition and completion times.
+	// A nil Clock means the real clock.
+	Clock clock.PassiveClock
 }
 
 // +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=incidents,verbs=get;list;watch
@@ -69,13 +93,16 @@ type IncidentReconciler struct {
 
 // Reconcile performs at most one phase transition per call.
 // Phase handlers mutate incident.Status in memory only; the single
-// status write happens at the end of Reconcile.
+// status write happens at the end of Reconcile, together with
+// phaseTransitionTime when the phase has changed.
 func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
 	var incident remediationv1alpha1.Incident
 	if err := r.Get(ctx, req.NamespacedName, &incident); err != nil {
 		if apierrors.IsNotFound(err) {
+			// The session of a deleted incident cannot be ended here: its ID
+			// is gone with the object. LogVeil drops it when the TTL expires.
 			r.Contexts.Delete(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
@@ -84,6 +111,7 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	if isTerminalPhase(incident.Status.Phase) {
 		r.Contexts.Delete(req.NamespacedName)
+		r.endSession(ctx, &incident)
 		return ctrl.Result{}, nil
 	}
 
@@ -100,12 +128,19 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		result, err = r.handleDetected(ctx, &incident)
 	case remediationv1alpha1.PhaseCollecting:
 		result, err = r.handleCollecting(ctx, &incident)
+	case remediationv1alpha1.PhaseSanitizing:
+		result, err = r.handleSanitizing(ctx, &incident)
 	default:
 		log.Info("Phase is not handled yet, skipping", "phase", incident.Status.Phase)
 		return ctrl.Result{}, nil
 	}
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	if incident.Status.Phase != orig.Phase {
+		now := metav1.NewTime(r.now())
+		incident.Status.PhaseTransitionTime = &now
 	}
 
 	if equality.Semantic.DeepEqual(orig, &incident.Status) {
@@ -127,6 +162,13 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	return result, nil
 }
 
+func (r *IncidentReconciler) now() time.Time {
+	if r.Clock == nil {
+		return time.Now()
+	}
+	return r.Clock.Now()
+}
+
 // handleNew accepts a freshly created Incident. detectedAt is set by the
 // detector in spec, so the only change here is the phase.
 func (r *IncidentReconciler) handleNew(_ context.Context, incident *remediationv1alpha1.Incident) (ctrl.Result, error) {
@@ -139,20 +181,16 @@ func (r *IncidentReconciler) handleNew(_ context.Context, incident *remediationv
 func (r *IncidentReconciler) handleDetected(ctx context.Context, incident *remediationv1alpha1.Incident) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	var policy remediationv1alpha1.RemediationPolicy
-	policyKey := client.ObjectKey{Namespace: incident.Namespace, Name: incident.Spec.PolicyRef}
-	if err := r.Get(ctx, policyKey, &policy); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		}
-		log.Info("Policy not found", "policy", incident.Spec.PolicyRef)
-		failIncident(incident, ReasonPolicyNotFound,
-			fmt.Sprintf("RemediationPolicy %q not found", incident.Spec.PolicyRef))
+	policy, err := r.incidentPolicy(ctx, incident)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if policy == nil {
 		return ctrl.Result{}, nil
 	}
 
 	if policy.Spec.Mode != remediationv1alpha1.ModeAuto {
-		failIncident(incident, ReasonModeNotSupported,
+		failIncident(incident, r.now(), ReasonModeNotSupported,
 			fmt.Sprintf("mode %q is not supported yet, only %q", policy.Spec.Mode, remediationv1alpha1.ModeAuto))
 		return ctrl.Result{}, nil
 	}
@@ -164,7 +202,7 @@ func (r *IncidentReconciler) handleDetected(ctx context.Context, incident *remed
 			return ctrl.Result{}, err
 		}
 		log.Info("Target Deployment not found", "deployment", incident.Spec.TargetRef)
-		failIncident(incident, ReasonTargetNotFound,
+		failIncident(incident, r.now(), ReasonTargetNotFound,
 			fmt.Sprintf("Deployment %q not found", incident.Spec.TargetRef))
 		return ctrl.Result{}, nil
 	}
@@ -177,6 +215,10 @@ func (r *IncidentReconciler) handleDetected(ctx context.Context, incident *remed
 // handleCollecting gathers failure context into the in-memory store.
 // The context is stored before the status write: if the write fails,
 // the next Reconcile collects again and overwrites the entry.
+//
+// The session ID is assigned here, so it reaches etcd before the first
+// Sanitize call; an existing ID is kept, because the session in the
+// sanitizer may still be alive after an operator restart.
 func (r *IncidentReconciler) handleCollecting(ctx context.Context, incident *remediationv1alpha1.Incident) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -190,7 +232,7 @@ func (r *IncidentReconciler) handleCollecting(ctx context.Context, incident *rem
 			return ctrl.Result{}, err
 		}
 		log.Info("Target Deployment not found", "deployment", incident.Spec.TargetRef)
-		failIncident(incident, ReasonTargetNotFound,
+		failIncident(incident, r.now(), ReasonTargetNotFound,
 			fmt.Sprintf("Deployment %q not found", incident.Spec.TargetRef))
 		return ctrl.Result{}, nil
 	}
@@ -198,7 +240,7 @@ func (r *IncidentReconciler) handleCollecting(ctx context.Context, incident *rem
 	fragments, err := r.collectContext(ctx, &deployment)
 	if errors.Is(err, errNoFailingPods) {
 		log.Info("No failing pods left", "deployment", deployment.Name)
-		failIncident(incident, ReasonNoFailingPods,
+		failIncident(incident, r.now(), ReasonNoFailingPods,
 			fmt.Sprintf("Deployment %q has no failing pods", deployment.Name))
 		return ctrl.Result{}, nil
 	}
@@ -210,29 +252,177 @@ func (r *IncidentReconciler) handleCollecting(ctx context.Context, incident *rem
 		UID:         incident.UID,
 		Attempt:     incident.Status.Attempt,
 		Raw:         fragments,
-		CollectedAt: time.Now(),
+		CollectedAt: r.now(),
 	})
 	// Only sizes are logged: fragment content is raw data.
 	log.V(1).Info("Context collected", "fragments", len(fragments), "bytes", contextSize(fragments))
 
+	if incident.Status.SessionID == "" {
+		incident.Status.SessionID = uuid.NewString()
+	}
 	incident.Status.Phase = remediationv1alpha1.PhaseSanitizing
 	return ctrl.Result{}, nil
 }
 
-// failIncident moves the incident to Failed and records why.
+// handleSanitizing passes the collected context through the sanitizer.
+// It is fail-closed: on any error the raw context stays in the operator and
+// the incident does not move to Analyzing. Retries do not count as
+// remediation attempts.
+func (r *IncidentReconciler) handleSanitizing(ctx context.Context, incident *remediationv1alpha1.Incident) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	key := client.ObjectKeyFromObject(incident)
+
+	ic, ok := r.Contexts.Get(key, incident.UID, incident.Status.Attempt)
+	if !ok {
+		log.Info("Collected context is lost, collecting again")
+		incident.Status.Phase = remediationv1alpha1.PhaseCollecting
+		return ctrl.Result{}, nil
+	}
+	if ic.Sanitized != nil {
+		// Sanitized on an earlier pass whose status write failed.
+		incident.Status.Phase = remediationv1alpha1.PhaseAnalyzing
+		return ctrl.Result{}, nil
+	}
+
+	policy, err := r.incidentPolicy(ctx, incident)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if policy == nil {
+		return ctrl.Result{}, nil
+	}
+
+	req := sanitizer.SanitizeRequest{
+		SessionID:     incident.Status.SessionID,
+		CreateSession: true,
+		TTL:           policyMappingTTL(policy),
+		IncidentID:    key.String(),
+		Fragments:     ic.Raw,
+	}
+	resp, err := r.sanitize(ctx, req)
+	if err == nil {
+		ic.Raw = nil
+		ic.Sanitized = resp.Fragments
+		r.Contexts.Put(key, ic)
+		log.V(1).Info("Context sanitized", "fragments", len(resp.Fragments), "tokens", len(resp.Tokens),
+			"sanitizerVersion", resp.SanitizerVersion)
+		incident.Status.Phase = remediationv1alpha1.PhaseAnalyzing
+		return ctrl.Result{}, nil
+	}
+
+	switch {
+	case errors.Is(err, sanitizer.ErrInvalidArgument):
+		// A contract violation on our side: retrying the same request cannot help.
+		log.Error(err, "Sanitizer rejected the request")
+		failIncident(incident, r.now(), ReasonSanitizerRejected, err.Error())
+		return ctrl.Result{}, nil
+
+	case errors.Is(err, sanitizer.ErrSessionNotFound):
+		// The session expired or the sanitizer restarted: start a new session
+		// from a fresh collection, as the contract requires.
+		log.Info("Sanitizer session not found, collecting again with a new session")
+		r.Contexts.Delete(key)
+		incident.Status.SessionID = uuid.NewString()
+		incident.Status.Phase = remediationv1alpha1.PhaseCollecting
+		return ctrl.Result{}, nil
+	}
+
+	if inPhase := r.now().Sub(phaseEnteredAt(incident)); inPhase >= sanitizeDeadline {
+		log.Error(err, "Sanitizer unavailable for too long", "inPhase", inPhase.Round(time.Second).String())
+		failIncident(incident, r.now(), ReasonSanitizerUnavailable,
+			fmt.Sprintf("sanitizer unavailable for %s: %v", inPhase.Round(time.Second), err))
+		return ctrl.Result{}, nil
+	}
+
+	log.Info("Sanitizer call failed, retrying", "error", err.Error(), "retryAfter", sanitizeRetryInterval.String())
+	return ctrl.Result{RequeueAfter: sanitizeRetryInterval}, nil
+}
+
+// sanitize calls the sanitizer with a timeout and checks the response
+// against the request. A response that breaks the contract is an error:
+// the sanitizer is outside the operator's trust boundary.
+func (r *IncidentReconciler) sanitize(ctx context.Context, req sanitizer.SanitizeRequest) (sanitizer.SanitizeResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, sanitizerCallTimeout)
+	defer cancel()
+
+	resp, err := r.Sanitizer.Sanitize(ctx, req)
+	if err != nil {
+		return sanitizer.SanitizeResponse{}, fmt.Errorf("sanitize: %w", err)
+	}
+	if err := sanitizer.ValidateSanitizeResponse(req, resp); err != nil {
+		return sanitizer.SanitizeResponse{}, err
+	}
+	return resp, nil
+}
+
+// endSession closes the sanitizer session of a finished incident. The call
+// is idempotent, so repeating it on every event of a terminal incident is
+// safe; an error is only logged, because the session expires by TTL anyway.
+func (r *IncidentReconciler) endSession(ctx context.Context, incident *remediationv1alpha1.Incident) {
+	if incident.Status.SessionID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, sanitizerCallTimeout)
+	defer cancel()
+
+	_, err := r.Sanitizer.EndSession(ctx, sanitizer.EndSessionRequest{SessionID: incident.Status.SessionID})
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to end sanitizer session")
+	}
+}
+
+// incidentPolicy reads the policy of the incident. If it no longer exists,
+// the incident is moved to Failed and nil is returned without an error.
+func (r *IncidentReconciler) incidentPolicy(
+	ctx context.Context,
+	incident *remediationv1alpha1.Incident,
+) (*remediationv1alpha1.RemediationPolicy, error) {
+	var policy remediationv1alpha1.RemediationPolicy
+	key := client.ObjectKey{Namespace: incident.Namespace, Name: incident.Spec.PolicyRef}
+	if err := r.Get(ctx, key, &policy); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return nil, err
+		}
+		logf.FromContext(ctx).Info("Policy not found", "policy", incident.Spec.PolicyRef)
+		failIncident(incident, r.now(), ReasonPolicyNotFound,
+			fmt.Sprintf("RemediationPolicy %q not found", incident.Spec.PolicyRef))
+		return nil, nil
+	}
+	return &policy, nil
+}
+
+func policyMappingTTL(policy *remediationv1alpha1.RemediationPolicy) time.Duration {
+	if policy.Spec.MappingTTL == nil {
+		return defaultMappingTTL
+	}
+	return policy.Spec.MappingTTL.Duration
+}
+
+// phaseEnteredAt returns when the incident entered its current phase. For
+// incidents written before phaseTransitionTime existed it falls back to the
+// creation time, which only makes phase deadlines expire earlier.
+func phaseEnteredAt(incident *remediationv1alpha1.Incident) time.Time {
+	if incident.Status.PhaseTransitionTime != nil {
+		return incident.Status.PhaseTransitionTime.Time
+	}
+	return incident.CreationTimestamp.Time
+}
+
+// failIncident moves the incident to Failed at time now and records why.
 // resolvedAt stays empty: MTTR is computed for resolved incidents only.
 // completedAt is set for every terminal phase: the detector counts the
 // cooldown of the Deployment from it.
-func failIncident(incident *remediationv1alpha1.Incident, reason, message string) {
-	now := metav1.Now()
+func failIncident(incident *remediationv1alpha1.Incident, now time.Time, reason, message string) {
+	completed := metav1.NewTime(now)
 	incident.Status.Phase = remediationv1alpha1.PhaseFailed
-	incident.Status.CompletedAt = &now
+	incident.Status.CompletedAt = &completed
 	meta.SetStatusCondition(&incident.Status.Conditions, metav1.Condition{
 		Type:               ConditionFailed,
 		Status:             metav1.ConditionTrue,
 		Reason:             reason,
 		Message:            message,
 		ObservedGeneration: incident.Generation,
+		LastTransitionTime: completed,
 	})
 }
 

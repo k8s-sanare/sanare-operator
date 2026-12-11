@@ -108,6 +108,10 @@ type IncidentStatus struct {
 	// +optional
 	SessionID string `json:"sessionID,omitempty"`
 
+	// phaseTransitionTime - cooldown between phases
+	// +optional
+	PhaseTransitionTime *metav1.Time `json:"phaseTransitionTime,omitempty"`
+
 	// resolvedAt - timestamp of resolving
 	// +optional
 	ResolvedAt *metav1.Time `json:"resolvedAt,omitempty"`

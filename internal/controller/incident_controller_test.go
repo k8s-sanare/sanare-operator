@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -22,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	remediationv1alpha1 "github.com/k8s-sanare/sanare-operator/api/v1alpha1"
+	"github.com/k8s-sanare/sanare-operator/internal/sanitizer"
 )
 
 const (
@@ -109,6 +111,7 @@ func newTestIncidentReconciler(t *testing.T, funcs interceptor.Funcs, objs ...cl
 		Clientset: kubefake.NewClientset(),
 		Scheme:    scheme,
 		Contexts:  NewContextStore(),
+		Sanitizer: &sanitizer.Passthrough{},
 	}
 }
 
@@ -197,7 +200,7 @@ func TestIncidentReconcile_NoWriteForStablePhases(t *testing.T) {
 		name  string
 		phase remediationv1alpha1.IncidentPhase
 	}{
-		{name: "sanitizing is not handled yet", phase: remediationv1alpha1.PhaseSanitizing},
+		{name: "applying is not handled yet", phase: remediationv1alpha1.PhaseApplying},
 		{name: "resolved is terminal", phase: remediationv1alpha1.PhaseResolved},
 		{name: "failed is terminal", phase: remediationv1alpha1.PhaseFailed},
 		{name: "unhandled phase is skipped", phase: remediationv1alpha1.PhaseAnalyzing},
@@ -428,9 +431,11 @@ func TestIncidentReconcile_StatusUpdateErrors(t *testing.T) {
 func TestFailIncidentSetsCompletedAt(t *testing.T) {
 	inc := newTestIncident(remediationv1alpha1.PhaseDetected)
 
-	failIncident(inc, ReasonTargetNotFound, "gone")
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
-	if inc.Status.CompletedAt == nil {
-		t.Fatal("completedAt is not set")
+	failIncident(inc, now, ReasonTargetNotFound, "gone")
+
+	if inc.Status.CompletedAt == nil || !inc.Status.CompletedAt.Time.Equal(now) {
+		t.Fatalf("completedAt = %v, want %v", inc.Status.CompletedAt, now)
 	}
 }

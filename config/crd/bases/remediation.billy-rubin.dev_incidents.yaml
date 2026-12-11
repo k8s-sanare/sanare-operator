@@ -191,6 +191,10 @@ spec:
                 - Resolved
                 - Failed
                 type: string
+              phaseTransitionTime:
+                description: phaseTransitionTime - cooldown between phases
+                format: date-time
+                type: string
               resolvedAt:
                 description: resolvedAt - timestamp of resolving
                 format: date-time
