@@ -126,3 +126,11 @@ func validateSessionID(id string) error {
 	}
 	return nil
 }
+
+// tokenSearchPattern finds tokens inside arbitrary text.
+var tokenSearchPattern = regexp.MustCompile(`<[A-Z]+_[1-9][0-9]*>`)
+
+// FindTokens returns the token-like substrings of s in order of appearance.
+func FindTokens(s string) []string {
+	return tokenSearchPattern.FindAllString(s, -1)
+}

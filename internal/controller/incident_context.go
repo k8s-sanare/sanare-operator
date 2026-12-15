@@ -6,6 +6,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/k8s-sanare/sanare-operator/internal/analyzer"
 	"github.com/k8s-sanare/sanare-operator/internal/sanitizer"
 )
 
@@ -19,8 +20,16 @@ type IncidentContext struct {
 	// raw data must not live longer than needed.
 	Raw []sanitizer.Fragment
 	// Sanitized is the only form of the context the analyzer may receive.
-	Sanitized   []sanitizer.SanitizedFragment
-	CollectedAt time.Time
+	Sanitized []sanitizer.SanitizedFragment
+	// Tokens lists the tokens issued for Sanitized; a fix may use only these.
+	Tokens []sanitizer.TokenInfo
+	// Proposal is the fix suggested by the analyzer, still in tokens. It is
+	// kept in memory only: in MVP it is not written to the Incident status.
+	Proposal *analyzer.Proposal
+	// InvalidResponses counts analyzer answers rejected by validation in
+	// this attempt; it resets with the context on an operator restart.
+	InvalidResponses int
+	CollectedAt      time.Time
 }
 
 // ContextStore keeps IncidentContext per Incident. The key is the

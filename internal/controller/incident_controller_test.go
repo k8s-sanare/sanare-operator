@@ -62,7 +62,10 @@ func newTestIncident(phase remediationv1alpha1.IncidentPhase) *remediationv1alph
 func newTestPolicy(mode remediationv1alpha1.Mode) *remediationv1alpha1.RemediationPolicy {
 	return &remediationv1alpha1.RemediationPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: testPolicyName, Namespace: testNamespace},
-		Spec:       remediationv1alpha1.RemediationPolicySpec{Mode: mode},
+		Spec: remediationv1alpha1.RemediationPolicySpec{
+			Mode:     mode,
+			Analyzer: remediationv1alpha1.AnalyzerExternal,
+		},
 	}
 }
 
@@ -203,7 +206,7 @@ func TestIncidentReconcile_NoWriteForStablePhases(t *testing.T) {
 		{name: "applying is not handled yet", phase: remediationv1alpha1.PhaseApplying},
 		{name: "resolved is terminal", phase: remediationv1alpha1.PhaseResolved},
 		{name: "failed is terminal", phase: remediationv1alpha1.PhaseFailed},
-		{name: "unhandled phase is skipped", phase: remediationv1alpha1.PhaseAnalyzing},
+		{name: "unhandled phase is skipped", phase: remediationv1alpha1.PhaseVerifying},
 	}
 
 	for _, tt := range tests {

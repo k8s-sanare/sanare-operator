@@ -21,19 +21,17 @@ import (
 	"flag"
 	"os"
 
-	"github.com/k8s-sanare/sanare-operator/internal/sanitizer"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/utils/clock"
-
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -41,7 +39,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	remediationv1alpha1 "github.com/k8s-sanare/sanare-operator/api/v1alpha1"
+	"github.com/k8s-sanare/sanare-operator/internal/analyzer/openai"
 	"github.com/k8s-sanare/sanare-operator/internal/controller"
+	"github.com/k8s-sanare/sanare-operator/internal/sanitizer"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -68,6 +68,8 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
+	var llmBaseURL, llmModel string
+	var llmSeed int
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -87,6 +89,10 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	flag.StringVar(&llmBaseURL, "llm-base-url", "http://localhost:11434/v1",
+		"Root of the OpenAI-compatible API of the analyzer model.")
+	flag.StringVar(&llmModel, "llm-model", "", "Name of the analyzer model with its tag.")
+	flag.IntVar(&llmSeed, "llm-seed", 42, "Sampling seed of the analyzer model.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -187,21 +193,37 @@ func main() {
 		os.Exit(1)
 	}
 
+	// pods/log is not available through the controller-runtime client.
 	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
 	if err != nil {
-		setupLog.Error(err, "unable to create clientset")
+		setupLog.Error(err, "Failed to create clientset")
 		os.Exit(1)
 	}
+
+	// The key is read from the environment, not from a flag: flags are
+	// visible in the process list.
+	llm, err := openai.New(openai.Config{
+		BaseURL: llmBaseURL,
+		Model:   llmModel,
+		APIKey:  os.Getenv("LLM_API_KEY"),
+		Seed:    llmSeed,
+	})
+	if err != nil {
+		setupLog.Error(err, "Failed to configure analyzer")
+		os.Exit(1)
+	}
+
 	if err := (&controller.IncidentReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
 		Clientset: clientset,
 		Scheme:    mgr.GetScheme(),
-		Sanitizer: &sanitizer.Passthrough{},
-		Clock:     clock.RealClock{},
 		Contexts:  controller.NewContextStore(),
+		Sanitizer: &sanitizer.Passthrough{},
+		Analyzer:  llm,
+		Clock:     clock.RealClock{},
 	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "Incident")
+		setupLog.Error(err, "Failed to create controller", "controller", "incident")
 		os.Exit(1)
 	}
 

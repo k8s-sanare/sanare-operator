@@ -16,8 +16,6 @@ type Passthrough struct {
 	Now func() time.Time
 }
 
-var _ Client = (*Passthrough)(nil)
-
 // PassthroughVersion is reported as SanitizerVersion, so that results produced without
 // sanitization can be told apart in experiments.
 const PassthroughVersion = "passthrough"

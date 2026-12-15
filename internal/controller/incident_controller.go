@@ -36,6 +36,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	remediationv1alpha1 "github.com/k8s-sanare/sanare-operator/api/v1alpha1"
+	"github.com/k8s-sanare/sanare-operator/internal/analyzer"
 	"github.com/k8s-sanare/sanare-operator/internal/sanitizer"
 )
 
@@ -49,6 +50,11 @@ const (
 	ReasonNoFailingPods        = "NoFailingPods"
 	ReasonSanitizerRejected    = "SanitizerRejected"
 	ReasonSanitizerUnavailable = "SanitizerUnavailable"
+	ReasonAnalyzerNotSupported = "AnalyzerNotSupported"
+	ReasonNoProposal           = "NoProposal"
+	ReasonInvalidProposal      = "InvalidProposal"
+	ReasonAnalyzerUnavailable  = "AnalyzerUnavailable"
+	ReasonAnalyzerFailed       = "AnalyzerFailed"
 )
 
 const (
@@ -63,6 +69,18 @@ const (
 	sanitizeRetryInterval = 15 * time.Second
 	// defaultMappingTTL matches the CRD default of RemediationPolicy.spec.mappingTTL.
 	defaultMappingTTL = 10 * time.Minute
+
+	// analyzerCallTimeout bounds one synchronous analyzer call. An LLM on a
+	// shared GPU may take tens of seconds; while the call runs, the worker
+	// of this controller is busy and other incidents wait.
+	analyzerCallTimeout = 2 * time.Minute
+	// analyzeDeadline is how long an incident may stay in Analyzing while
+	// the analyzer is unavailable.
+	analyzeDeadline = 10 * time.Minute
+	// analyzeRetryInterval is the pause between calls to an unavailable analyzer.
+	analyzeRetryInterval = 30 * time.Second
+	// maxInvalidResponses is how many rejected answers an attempt tolerates.
+	maxInvalidResponses = 3
 )
 
 // IncidentReconciler drives an Incident through its phases.
@@ -78,6 +96,8 @@ type IncidentReconciler struct {
 	Contexts *ContextStore
 	// Sanitizer is the only way collected context leaves the operator.
 	Sanitizer sanitizer.Client
+	// Analyzer proposes fixes from sanitized context.
+	Analyzer analyzer.Analyzer
 	// Clock provides phase transition and completion times.
 	// A nil Clock means the real clock.
 	Clock clock.PassiveClock
@@ -130,6 +150,8 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		result, err = r.handleCollecting(ctx, &incident)
 	case remediationv1alpha1.PhaseSanitizing:
 		result, err = r.handleSanitizing(ctx, &incident)
+	case remediationv1alpha1.PhaseAnalyzing:
+		result, err = r.handleAnalyzing(ctx, &incident)
 	default:
 		log.Info("Phase is not handled yet, skipping", "phase", incident.Status.Phase)
 		return ctrl.Result{}, nil
@@ -177,7 +199,8 @@ func (r *IncidentReconciler) handleNew(_ context.Context, incident *remediationv
 }
 
 // handleDetected checks that the incident can be remediated: the policy
-// still exists and allows Auto mode, and the target Deployment exists.
+// still exists, allows Auto mode and an analyzer the operator has, and the
+// target Deployment exists.
 func (r *IncidentReconciler) handleDetected(ctx context.Context, incident *remediationv1alpha1.Incident) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -192,6 +215,14 @@ func (r *IncidentReconciler) handleDetected(ctx context.Context, incident *remed
 	if policy.Spec.Mode != remediationv1alpha1.ModeAuto {
 		failIncident(incident, r.now(), ReasonModeNotSupported,
 			fmt.Sprintf("mode %q is not supported yet, only %q", policy.Spec.Mode, remediationv1alpha1.ModeAuto))
+		return ctrl.Result{}, nil
+	}
+
+	// In MVP the only analyzer is an LLM behind an external API.
+	if policy.Spec.Analyzer != remediationv1alpha1.AnalyzerExternal {
+		failIncident(incident, r.now(), ReasonAnalyzerNotSupported,
+			fmt.Sprintf("analyzer %q is not supported yet, only %q",
+				policy.Spec.Analyzer, remediationv1alpha1.AnalyzerExternal))
 		return ctrl.Result{}, nil
 	}
 
@@ -303,6 +334,7 @@ func (r *IncidentReconciler) handleSanitizing(ctx context.Context, incident *rem
 	if err == nil {
 		ic.Raw = nil
 		ic.Sanitized = resp.Fragments
+		ic.Tokens = resp.Tokens
 		r.Contexts.Put(key, ic)
 		log.V(1).Info("Context sanitized", "fragments", len(resp.Fragments), "tokens", len(resp.Tokens),
 			"sanitizerVersion", resp.SanitizerVersion)
@@ -336,6 +368,97 @@ func (r *IncidentReconciler) handleSanitizing(ctx context.Context, incident *rem
 
 	log.Info("Sanitizer call failed, retrying", "error", err.Error(), "retryAfter", sanitizeRetryInterval.String())
 	return ctrl.Result{RequeueAfter: sanitizeRetryInterval}, nil
+}
+
+// handleAnalyzing asks the analyzer for a fix. The analyzer receives only
+// sanitized context, and its answer is untrusted: the implementation
+// validates it, and Applying checks it again before anything is changed.
+//
+// The proposal stays in memory. Nothing from the answer is logged or written
+// to the status except counts: with a passthrough sanitizer it may carry raw
+// data.
+func (r *IncidentReconciler) handleAnalyzing(ctx context.Context, incident *remediationv1alpha1.Incident) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	key := client.ObjectKeyFromObject(incident)
+
+	ic, ok := r.Contexts.Get(key, incident.UID, incident.Status.Attempt)
+	if !ok || ic.Sanitized == nil {
+		log.Info("Sanitized context is lost, collecting again")
+		incident.Status.Phase = remediationv1alpha1.PhaseCollecting
+		return ctrl.Result{}, nil
+	}
+	if ic.Proposal != nil {
+		// Proposed on an earlier pass whose status write failed.
+		incident.Status.Phase = remediationv1alpha1.PhaseApplying
+		return ctrl.Result{}, nil
+	}
+
+	policy, err := r.incidentPolicy(ctx, incident)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if policy == nil {
+		return ctrl.Result{}, nil
+	}
+
+	in := analyzer.Input{
+		Reason:       incident.Spec.Reason,
+		AllowedPaths: policy.Spec.AllowedPaths,
+		Fragments:    ic.Sanitized,
+		Tokens:       ic.Tokens,
+	}
+	callCtx, cancel := context.WithTimeout(ctx, analyzerCallTimeout)
+	proposal, err := r.Analyzer.Analyze(callCtx, in)
+	cancel()
+
+	call := proposal.Call
+	callLog := log.WithValues("analyzer", call.Analyzer, "model", call.Model, "promptVersion", call.PromptVersion,
+		"duration", call.Duration.Round(time.Millisecond).String(),
+		"promptTokens", call.PromptTokens, "outputTokens", call.OutputTokens)
+
+	switch {
+	case err == nil:
+		ic.Proposal = &proposal
+		r.Contexts.Put(key, ic)
+		callLog.Info("Fix proposed", "operations", len(proposal.Patch))
+		incident.Status.Phase = remediationv1alpha1.PhaseApplying
+		return ctrl.Result{}, nil
+
+	case errors.Is(err, analyzer.ErrNoProposal):
+		callLog.Info("Analyzer found no fix")
+		failIncident(incident, r.now(), ReasonNoProposal, "analyzer found no fix")
+		return ctrl.Result{}, nil
+
+	case errors.Is(err, analyzer.ErrInvalidResponse):
+		ic.InvalidResponses++
+		r.Contexts.Put(key, ic)
+		// Validation errors name rules and operation indexes, never values.
+		callLog.Info("Analyzer answer rejected", "reason", err.Error(),
+			"rejected", ic.InvalidResponses, "limit", maxInvalidResponses)
+		if ic.InvalidResponses >= maxInvalidResponses {
+			failIncident(incident, r.now(), ReasonInvalidProposal,
+				fmt.Sprintf("analyzer answers rejected %d times", ic.InvalidResponses))
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+
+	case errors.Is(err, analyzer.ErrUnavailable):
+		if inPhase := r.now().Sub(phaseEnteredAt(incident)); inPhase >= analyzeDeadline {
+			callLog.Error(err, "Analyzer unavailable for too long", "inPhase", inPhase.Round(time.Second).String())
+			failIncident(incident, r.now(), ReasonAnalyzerUnavailable,
+				fmt.Sprintf("analyzer unavailable for %s", inPhase.Round(time.Second)))
+			return ctrl.Result{}, nil
+		}
+		callLog.Info("Analyzer unavailable, retrying", "error", err.Error(), "retryAfter", analyzeRetryInterval.String())
+		return ctrl.Result{RequeueAfter: analyzeRetryInterval}, nil
+
+	default:
+		// A configuration or programming error: retrying will not help. The
+		// message stays generic, because the error may come from a server.
+		callLog.Error(err, "Analyzer failed")
+		failIncident(incident, r.now(), ReasonAnalyzerFailed, "analyzer failed, see operator logs")
+		return ctrl.Result{}, nil
+	}
 }
 
 // sanitize calls the sanitizer with a timeout and checks the response
