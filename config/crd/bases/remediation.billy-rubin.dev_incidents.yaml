@@ -211,6 +211,13 @@ spec:
               sessionID:
                 description: sessionID - session ID of map table
                 type: string
+              targetGeneration:
+                description: |-
+                  targetGeneration is the generation of the target Deployment after the
+                  fix was applied. Verifying waits until the Deployment controller has
+                  observed it.
+                format: int64
+                type: integer
             type: object
         required:
         - spec

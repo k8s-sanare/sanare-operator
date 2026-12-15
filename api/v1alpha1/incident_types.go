@@ -121,6 +121,12 @@ type IncidentStatus struct {
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 
+	// targetGeneration is the generation of the target Deployment after the
+	// fix was applied. Verifying waits until the Deployment controller has
+	// observed it.
+	// +optional
+	TargetGeneration int64 `json:"targetGeneration,omitempty"`
+
 	// result - processing result.
 	// +optional
 	Result Result `json:"result,omitempty"`

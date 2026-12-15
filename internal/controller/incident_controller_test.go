@@ -203,7 +203,6 @@ func TestIncidentReconcile_NoWriteForStablePhases(t *testing.T) {
 		name  string
 		phase remediationv1alpha1.IncidentPhase
 	}{
-		{name: "applying is not handled yet", phase: remediationv1alpha1.PhaseApplying},
 		{name: "resolved is terminal", phase: remediationv1alpha1.PhaseResolved},
 		{name: "failed is terminal", phase: remediationv1alpha1.PhaseFailed},
 		{name: "unhandled phase is skipped", phase: remediationv1alpha1.PhaseVerifying},

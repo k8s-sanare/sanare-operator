@@ -221,6 +221,7 @@ func main() {
 		Contexts:  controller.NewContextStore(),
 		Sanitizer: &sanitizer.Passthrough{},
 		Analyzer:  llm,
+		Recorder:  mgr.GetEventRecorder("sanare-incident-controller"),
 		Clock:     clock.RealClock{},
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "incident")

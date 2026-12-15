@@ -29,6 +29,10 @@ type IncidentContext struct {
 	// InvalidResponses counts analyzer answers rejected by validation in
 	// this attempt; it resets with the context on an operator restart.
 	InvalidResponses int
+	// TargetGeneration is the generation of the target Deployment when the
+	// context was collected. Applying compares it with the live object to
+	// detect changes made by someone else since the analysis.
+	TargetGeneration int64
 	CollectedAt      time.Time
 }
 

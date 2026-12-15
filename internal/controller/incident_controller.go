@@ -20,16 +20,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -55,6 +58,8 @@ const (
 	ReasonInvalidProposal      = "InvalidProposal"
 	ReasonAnalyzerUnavailable  = "AnalyzerUnavailable"
 	ReasonAnalyzerFailed       = "AnalyzerFailed"
+	ReasonPatchRejected        = "PatchRejected"
+	ReasonUnknownTokens        = "UnknownTokens"
 )
 
 const (
@@ -98,6 +103,8 @@ type IncidentReconciler struct {
 	Sanitizer sanitizer.Client
 	// Analyzer proposes fixes from sanitized context.
 	Analyzer analyzer.Analyzer
+	// Recorder emits Events about changes the reconciler makes to targets.
+	Recorder events.EventRecorder
 	// Clock provides phase transition and completion times.
 	// A nil Clock means the real clock.
 	Clock clock.PassiveClock
@@ -107,9 +114,11 @@ type IncidentReconciler struct {
 // +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=incidents/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=remediationpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=deployments;replicasets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=events,verbs=list
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile performs at most one phase transition per call.
 // Phase handlers mutate incident.Status in memory only; the single
@@ -152,6 +161,8 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		result, err = r.handleSanitizing(ctx, &incident)
 	case remediationv1alpha1.PhaseAnalyzing:
 		result, err = r.handleAnalyzing(ctx, &incident)
+	case remediationv1alpha1.PhaseApplying:
+		result, err = r.handleApplying(ctx, &incident)
 	default:
 		log.Info("Phase is not handled yet, skipping", "phase", incident.Status.Phase)
 		return ctrl.Result{}, nil
@@ -280,10 +291,11 @@ func (r *IncidentReconciler) handleCollecting(ctx context.Context, incident *rem
 	}
 
 	r.Contexts.Put(client.ObjectKeyFromObject(incident), IncidentContext{
-		UID:         incident.UID,
-		Attempt:     incident.Status.Attempt,
-		Raw:         fragments,
-		CollectedAt: r.now(),
+		UID:              incident.UID,
+		Attempt:          incident.Status.Attempt,
+		Raw:              fragments,
+		TargetGeneration: deployment.Generation,
+		CollectedAt:      r.now(),
 	})
 	// Only sizes are logged: fragment content is raw data.
 	log.V(1).Info("Context collected", "fragments", len(fragments), "bytes", contextSize(fragments))
@@ -461,6 +473,124 @@ func (r *IncidentReconciler) handleAnalyzing(ctx context.Context, incident *reme
 	}
 }
 
+// handleApplying restores the proposed fix and writes it to the target
+// Deployment. The proposal is untrusted, so it is validated again against
+// the current policy, restored only through the sanitizer and checked by a
+// dry-run before the real update.
+//
+// Restored values exist only in local variables of this call: they are not
+// logged, stored in the context or written to the status or Events.
+func (r *IncidentReconciler) handleApplying(ctx context.Context, incident *remediationv1alpha1.Incident) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	key := client.ObjectKeyFromObject(incident)
+
+	ic, ok := r.Contexts.Get(key, incident.UID, incident.Status.Attempt)
+	if !ok || ic.Proposal == nil {
+		log.Info("Proposed fix is lost, collecting again")
+		incident.Status.Phase = remediationv1alpha1.PhaseCollecting
+		return ctrl.Result{}, nil
+	}
+
+	policy, err := r.incidentPolicy(ctx, incident)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if policy == nil {
+		return ctrl.Result{}, nil
+	}
+	// A person may switch the policy away from Auto to stop the automation
+	// while the analyzer is running; nothing is applied then.
+	if policy.Spec.Mode != remediationv1alpha1.ModeAuto {
+		failIncident(incident, r.now(), ReasonModeNotSupported,
+			fmt.Sprintf("policy mode changed to %q before the fix was applied", policy.Spec.Mode))
+		return ctrl.Result{}, nil
+	}
+
+	in := analyzer.Input{
+		Reason:       incident.Spec.Reason,
+		AllowedPaths: policy.Spec.AllowedPaths,
+		Fragments:    ic.Sanitized,
+		Tokens:       ic.Tokens,
+	}
+	if err := analyzer.ValidateProposal(in, *ic.Proposal); err != nil {
+		// allowedPaths may have been narrowed since the analysis.
+		log.Info("Proposed fix rejected on recheck", "reason", err.Error())
+		failIncident(incident, r.now(), ReasonInvalidProposal, "proposed fix does not pass validation against the current policy")
+		return ctrl.Result{}, nil
+	}
+
+	ops, err := r.restorePatch(ctx, incident.Status.SessionID, ic.Proposal.Patch)
+	if err != nil {
+		return r.restoreFailed(ctx, incident, err)
+	}
+
+	var live appsv1.Deployment
+	targetKey := client.ObjectKey{Namespace: incident.Namespace, Name: incident.Spec.TargetRef}
+	if err := r.Get(ctx, targetKey, &live); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		log.Info("Target Deployment not found", "deployment", incident.Spec.TargetRef)
+		failIncident(incident, r.now(), ReasonTargetNotFound,
+			fmt.Sprintf("Deployment %q not found", incident.Spec.TargetRef))
+		return ctrl.Result{}, nil
+	}
+	changedSinceCollect := live.Generation != ic.TargetGeneration
+
+	patched, err := applyPatch(&live, ops)
+	if err != nil {
+		// The error of json-patch quotes paths and values, so it is dropped.
+		if changedSinceCollect {
+			log.Info("Deployment changed since the context was collected, collecting again",
+				"collectedGeneration", ic.TargetGeneration, "generation", live.Generation)
+			incident.Status.Phase = remediationv1alpha1.PhaseCollecting
+			return ctrl.Result{}, nil
+		}
+		log.Info("Proposed fix does not apply to the Deployment", "deployment", live.Name)
+		failIncident(incident, r.now(), ReasonInvalidProposal, "proposed fix does not apply to the Deployment")
+		return ctrl.Result{}, nil
+	}
+
+	if equality.Semantic.DeepEqual(live.Spec, patched.Spec) {
+		if !changedSinceCollect {
+			// Nothing changed since collection and the fix changes nothing:
+			// verifying it would only wait for verifyTimeout.
+			log.Info("Proposed fix does not change the Deployment", "deployment", live.Name)
+			failIncident(incident, r.now(), ReasonInvalidProposal, "proposed fix does not change the Deployment")
+			return ctrl.Result{}, nil
+		}
+		// Applied on an earlier pass whose status write failed.
+		log.Info("Fix is already applied to Deployment", "deployment", live.Name, "generation", live.Generation)
+		incident.Status.TargetGeneration = live.Generation
+		incident.Status.Phase = remediationv1alpha1.PhaseVerifying
+		return ctrl.Result{}, nil
+	}
+
+	if changedSinceCollect {
+		log.Info("Deployment changed since the context was collected, collecting again",
+			"collectedGeneration", ic.TargetGeneration, "generation", live.Generation)
+		incident.Status.Phase = remediationv1alpha1.PhaseCollecting
+		return ctrl.Result{}, nil
+	}
+
+	// resourceVersion comes from the Get above, so both updates fail with
+	// Conflict if the Deployment changed in between.
+	if err := r.Update(ctx, patched, client.DryRunAll); err != nil {
+		return r.updateFailed(ctx, incident, "dry-run update", err)
+	}
+	if err := r.Update(ctx, patched); err != nil {
+		return r.updateFailed(ctx, incident, "update", err)
+	}
+
+	incident.Status.TargetGeneration = patched.Generation
+	r.Recorder.Eventf(incident, patched, corev1.EventTypeNormal, EventReasonRemediationApplied, "Update",
+		"Applied a fix of %d operations to the target Deployment", len(ops))
+	log.Info("Fix applied to Deployment", "deployment", patched.Name,
+		"operations", len(ops), "generation", patched.Generation)
+	incident.Status.Phase = remediationv1alpha1.PhaseVerifying
+	return ctrl.Result{}, nil
+}
+
 // sanitize calls the sanitizer with a timeout and checks the response
 // against the request. A response that breaks the contract is an error:
 // the sanitizer is outside the operator's trust boundary.
@@ -557,8 +687,43 @@ func isTerminalPhase(phase remediationv1alpha1.IncidentPhase) bool {
 // No predicates: status writes do not bump generation, and each phase
 // transition must trigger the next Reconcile through the watch event.
 func (r *IncidentReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := r.checkDependencies(); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&remediationv1alpha1.Incident{}).
 		Named("incident").
 		Complete(r)
+}
+
+// checkDependencies reports every nil dependency at once, so that a wiring
+// mistake fails at startup and not with a panic in the phase that needs it.
+// Clock may be nil: it defaults to the real clock.
+func (r *IncidentReconciler) checkDependencies() error {
+	var missing []string
+	if r.Client == nil {
+		missing = append(missing, "Client")
+	}
+	if r.APIReader == nil {
+		missing = append(missing, "APIReader")
+	}
+	if r.Clientset == nil {
+		missing = append(missing, "Clientset")
+	}
+	if r.Contexts == nil {
+		missing = append(missing, "Contexts")
+	}
+	if r.Sanitizer == nil {
+		missing = append(missing, "Sanitizer")
+	}
+	if r.Analyzer == nil {
+		missing = append(missing, "Analyzer")
+	}
+	if r.Recorder == nil {
+		missing = append(missing, "Recorder")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("incident reconciler: missing dependencies: %s", strings.Join(missing, ", "))
+	}
+	return nil
 }
