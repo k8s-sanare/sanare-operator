@@ -36,6 +36,7 @@ import (
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	remediationv1alpha1 "github.com/k8s-sanare/sanare-operator/api/v1alpha1"
@@ -60,6 +61,13 @@ const (
 	ReasonAnalyzerFailed       = "AnalyzerFailed"
 	ReasonPatchRejected        = "PatchRejected"
 	ReasonUnknownTokens        = "UnknownTokens"
+	ReasonVerifyTimeout        = "VerifyTimeout"
+)
+
+// Reasons of Events about the outcome of an incident.
+const (
+	EventReasonIncidentResolved = "IncidentResolved"
+	EventReasonIncidentFailed   = "IncidentFailed"
 )
 
 const (
@@ -163,6 +171,8 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		result, err = r.handleAnalyzing(ctx, &incident)
 	case remediationv1alpha1.PhaseApplying:
 		result, err = r.handleApplying(ctx, &incident)
+	case remediationv1alpha1.PhaseVerifying:
+		result, err = r.handleVerifying(ctx, &incident)
 	default:
 		log.Info("Phase is not handled yet, skipping", "phase", incident.Status.Phase)
 		return ctrl.Result{}, nil
@@ -192,7 +202,34 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	log.Info("Phase transition", "from", orig.Phase, "to", incident.Status.Phase)
+	r.recordOutcome(&incident, orig.Phase)
 	return result, nil
+}
+
+// recordOutcome emits an Event when the incident has just reached a
+// terminal phase. It runs after the status write succeeded, so an outcome
+// lost to a conflict is not reported, and a terminal incident is never
+// reported twice: Reconcile returns early for terminal phases.
+//
+// Notes are passed as arguments to a fixed format, because a condition
+// message is not a format string.
+func (r *IncidentReconciler) recordOutcome(incident *remediationv1alpha1.Incident, from remediationv1alpha1.IncidentPhase) {
+	if incident.Status.Phase == from {
+		return
+	}
+	switch incident.Status.Phase {
+	case remediationv1alpha1.PhaseResolved:
+		mttr := incident.Status.ResolvedAt.Sub(incident.Spec.DetectedAt.Time)
+		r.Recorder.Eventf(incident, nil, corev1.EventTypeNormal, EventReasonIncidentResolved, "Verify",
+			"Target Deployment recovered, MTTR %s", mttr.Round(time.Second))
+	case remediationv1alpha1.PhaseFailed:
+		reason, message := "Unknown", ""
+		if cond := meta.FindStatusCondition(incident.Status.Conditions, ConditionFailed); cond != nil {
+			reason, message = cond.Reason, cond.Message
+		}
+		r.Recorder.Eventf(incident, nil, corev1.EventTypeWarning, EventReasonIncidentFailed, "Remediate",
+			"%s: %s", reason, message)
+	}
 }
 
 func (r *IncidentReconciler) now() time.Time {
@@ -584,11 +621,68 @@ func (r *IncidentReconciler) handleApplying(ctx context.Context, incident *remed
 
 	incident.Status.TargetGeneration = patched.Generation
 	r.Recorder.Eventf(incident, patched, corev1.EventTypeNormal, EventReasonRemediationApplied, "Update",
-		"Applied a fix of %d operations to the target Deployment", len(ops))
+		"Applied a fix to the target Deployment, operations: %d", len(ops))
 	log.Info("Fix applied to Deployment", "deployment", patched.Name,
 		"operations", len(ops), "generation", patched.Generation)
 	incident.Status.Phase = remediationv1alpha1.PhaseVerifying
 	return ctrl.Result{}, nil
+}
+
+// handleVerifying waits until the Deployment has rolled out the fix and
+// its pods are healthy, then resolves the incident; MTTR ends here.
+//
+// The phase needs nothing from the context store: everything it reads is in
+// the status and the cluster, so it survives an operator restart.
+func (r *IncidentReconciler) handleVerifying(ctx context.Context, incident *remediationv1alpha1.Incident) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	if incident.Status.TargetGeneration == 0 {
+		// Written before targetGeneration existed: there is no generation to
+		// wait for. Applying finds the fix already applied and sets it.
+		log.Info("Target generation is unknown, collecting again")
+		incident.Status.Phase = remediationv1alpha1.PhaseCollecting
+		return ctrl.Result{}, nil
+	}
+
+	var dep appsv1.Deployment
+	targetKey := client.ObjectKey{Namespace: incident.Namespace, Name: incident.Spec.TargetRef}
+	if err := r.Get(ctx, targetKey, &dep); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		log.Info("Target Deployment not found", "deployment", incident.Spec.TargetRef)
+		failIncident(incident, r.now(), ReasonTargetNotFound,
+			fmt.Sprintf("Deployment %q not found", incident.Spec.TargetRef))
+		return ctrl.Result{}, nil
+	}
+
+	pending, err := r.rolloutPending(ctx, &dep, incident.Status.TargetGeneration)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	now := r.now()
+	if pending == "" {
+		resolveIncident(incident, now)
+		log.Info("Incident resolved", "deployment", dep.Name,
+			"mttr", now.Sub(incident.Spec.DetectedAt.Time).Round(time.Millisecond).String(),
+			"verifying", now.Sub(phaseEnteredAt(incident)).Round(time.Millisecond).String())
+		return ctrl.Result{}, nil
+	}
+
+	timeout, err := r.verifyTimeout(ctx, incident)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if inPhase := now.Sub(phaseEnteredAt(incident)); inPhase >= timeout {
+		log.Info("Deployment not ready before verify timeout", "deployment", dep.Name,
+			"pending", pending, "timeout", timeout.String())
+		failIncident(incident, now, ReasonVerifyTimeout,
+			fmt.Sprintf("Deployment %q not ready after %s: %s", dep.Name, timeout, pending))
+		return ctrl.Result{}, nil
+	}
+
+	log.V(1).Info("Deployment not ready yet", "deployment", dep.Name, "pending", pending)
+	return ctrl.Result{RequeueAfter: verifyPollInterval}, nil
 }
 
 // sanitize calls the sanitizer with a timeout and checks the response
@@ -679,6 +773,16 @@ func failIncident(incident *remediationv1alpha1.Incident, now time.Time, reason,
 	})
 }
 
+// resolveIncident moves the incident to Resolved at time now. resolvedAt
+// and completedAt are the same moment: MTTR is resolvedAt - detectedAt.
+func resolveIncident(incident *remediationv1alpha1.Incident, now time.Time) {
+	resolved := metav1.NewTime(now)
+	incident.Status.Phase = remediationv1alpha1.PhaseResolved
+	incident.Status.ResolvedAt = &resolved
+	incident.Status.CompletedAt = &resolved
+	incident.Status.Result = remediationv1alpha1.ResultResolved
+}
+
 func isTerminalPhase(phase remediationv1alpha1.IncidentPhase) bool {
 	return phase == remediationv1alpha1.PhaseResolved || phase == remediationv1alpha1.PhaseFailed
 }
@@ -686,12 +790,15 @@ func isTerminalPhase(phase remediationv1alpha1.IncidentPhase) bool {
 // SetupWithManager sets up the controller with the Manager.
 // No predicates: status writes do not bump generation, and each phase
 // transition must trigger the next Reconcile through the watch event.
+// Deployments are watched so that Verifying notices a finished rollout at
+// once; only incidents in Verifying are enqueued.
 func (r *IncidentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := r.checkDependencies(); err != nil {
 		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&remediationv1alpha1.Incident{}).
+		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.verifyingIncidents)).
 		Named("incident").
 		Complete(r)
 }

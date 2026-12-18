@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -115,6 +116,9 @@ func newTestIncidentReconciler(t *testing.T, funcs interceptor.Funcs, objs ...cl
 		Scheme:    scheme,
 		Contexts:  NewContextStore(),
 		Sanitizer: &sanitizer.Passthrough{},
+		// Without a channel the fake recorder drops events; tests that check
+		// events replace it with events.NewFakeRecorder.
+		Recorder: &events.FakeRecorder{},
 	}
 }
 
@@ -205,7 +209,6 @@ func TestIncidentReconcile_NoWriteForStablePhases(t *testing.T) {
 	}{
 		{name: "resolved is terminal", phase: remediationv1alpha1.PhaseResolved},
 		{name: "failed is terminal", phase: remediationv1alpha1.PhaseFailed},
-		{name: "unhandled phase is skipped", phase: remediationv1alpha1.PhaseVerifying},
 	}
 
 	for _, tt := range tests {
