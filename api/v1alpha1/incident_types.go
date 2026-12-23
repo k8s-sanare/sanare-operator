@@ -21,46 +21,134 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
+// Reason - the cause of pod failure that lead to creation of an incident
+// +kubebuilder:validation:Enum=CrashLoopBackOff;ImagePullBackOff;OOMKilled;CreateContainerConfigError;ProbeFailure
+type Reason string
 
-// IncidentSpec defines the desired state of Incident
+const (
+	ReasonCrashLoopBackOff           Reason = "CrashLoopBackOff"
+	ReasonImagePullBackOff           Reason = "ImagePullBackOff"
+	ReasonOOMKilled                  Reason = "OOMKilled"
+	ReasonCreateContainerConfigError Reason = "CreateContainerConfigError"
+	ReasonProbeFailure               Reason = "ProbeFailure"
+)
+
+// IncidentPhase - current processing phase of Incident
+// +kubebuilder:validation:Enum=Detected;Collecting;Sanitizing;Analyzing;Deobfuscating;Validating;AwaitingApproval;Applying;Verifying;Resolved;Failed
+type IncidentPhase string
+
+const (
+	PhaseDetected         IncidentPhase = "Detected"
+	PhaseCollecting       IncidentPhase = "Collecting"
+	PhaseSanitizing       IncidentPhase = "Sanitizing"
+	PhaseAnalyzing        IncidentPhase = "Analyzing"
+	PhaseValidating       IncidentPhase = "Validating"
+	PhaseAwaitingApproval IncidentPhase = "AwaitingApproval"
+	PhaseApplying         IncidentPhase = "Applying"
+	PhaseVerifying        IncidentPhase = "Verifying"
+	PhaseResolved         IncidentPhase = "Resolved"
+	PhaseFailed           IncidentPhase = "Failed"
+	PhaseSuccess          IncidentPhase = "Success"
+)
+
+// Result - result of processing incident
+// +kubebuilder:validation:Enum=Resolved;RolledBack;AttemptsExhausted;CircuitOpen;Proposed
+type Result string
+
+const (
+	ResultResolved          Result = "Resolved"
+	ResultRolledBack        Result = "RolledBack"
+	ResultAttemptsExhausted Result = "AttemptsExhausted"
+	ResultCircuitOpen       Result = "CircuitOpen"
+	ResultProposed          Result = "Proposed" // режим DryRun: правка проверена, но не применена
+)
+
+// IncidentSpec contains facts of failure of pod
+// All fields, except Approval are immutable
 type IncidentSpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-	// The following markers will use OpenAPI v3 schema to validate the value
-	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
+	// targetRef - Deployment name
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="targetRef is immutable"
+	TargetRef string `json:"targetRef"`
 
-	// foo is an example field of Incident. Edit incident_types.go to remove/update
+	// policyRef - RemediationPolicy name, that defies processing.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="policyRef is immutable"
+	PolicyRef string `json:"policyRef"`
+
+	// reason - cause of pod's failure.
+	// +required
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="reason is immutable"
+	Reason Reason `json:"reason"`
+
+	// detectedAt - time stamp of failure detection
+	// +required
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="detectedAt is immutable"
+	DetectedAt metav1.Time `json:"detectedAt"`
+
+	// approval - подтверждение применения правки человеком (режим Approval).
+	// Единственное изменяемое поле spec.
 	// +optional
-	Foo *string `json:"foo,omitempty"`
+	Approval bool `json:"approval,omitempty"`
 }
 
 // IncidentStatus defines the observed state of Incident.
 type IncidentStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
+	// phase - current phase of processing of incident
+	// +optional
+	Phase IncidentPhase `json:"phase,omitempty"`
 
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
+	// attempt - current attempt number
+	// +optional
+	Attempt int32 `json:"attempt,omitempty"`
 
-	// conditions represent the current state of the Incident resource.
-	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
-	//
-	// Standard condition types include:
-	// - "Available": the resource is fully functional
-	// - "Progressing": the resource is being created or updated
-	// - "Degraded": the resource failed to reach or maintain its desired state
-	//
-	// The status of each condition is one of True, False, or Unknown.
+	// sessionID - session ID of map table
+	// +optional
+	SessionID string `json:"sessionID,omitempty"`
+
+	// phaseTransitionTime - cooldown between phases
+	// +optional
+	PhaseTransitionTime *metav1.Time `json:"phaseTransitionTime,omitempty"`
+
+	// resolvedAt - timestamp of resolving
+	// +optional
+	ResolvedAt *metav1.Time `json:"resolvedAt,omitempty"`
+
+	// CompletedAt is set when the incident enters a terminal phase (Resolved or Failed).
+	// The detector counts the Deployment's cooldown from it.
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+
+	// targetGeneration is the generation of the target Deployment after the
+	// fix was applied. Verifying waits until the Deployment controller has
+	// observed it.
+	// +optional
+	TargetGeneration int64 `json:"targetGeneration,omitempty"`
+
+	// result - processing result.
+	// +optional
+	Result Result `json:"result,omitempty"`
+
+	// conditions - standard conditions for kubectl describe.
+	// +optional
 	// +listType=map
 	// +listMapKey=type
-	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// observedGeneration - spec version that operator mentioned
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Target",type=string,JSONPath=`.spec.targetRef`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Attempt",type=integer,JSONPath=`.status.attempt`
+// +kubebuilder:printcolumn:name="Result",type=string,JSONPath=`.status.result`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // Incident is the Schema for the incidents API
 type Incident struct {

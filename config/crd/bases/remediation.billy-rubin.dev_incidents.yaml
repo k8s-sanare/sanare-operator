@@ -14,7 +14,23 @@ spec:
     singular: incident
   scope: Namespaced
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .spec.targetRef
+      name: Target
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.attempt
+      name: Attempt
+      type: integer
+    - jsonPath: .status.result
+      name: Result
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: Incident is the Schema for the incidents API
@@ -39,25 +55,65 @@ spec:
           spec:
             description: spec defines the desired state of Incident
             properties:
-              foo:
-                description: foo is an example field of Incident. Edit incident_types.go
-                  to remove/update
+              approval:
+                description: |-
+                  approval - подтверждение применения правки человеком (режим Approval).
+                  Единственное изменяемое поле spec.
+                type: boolean
+              detectedAt:
+                description: detectedAt - time stamp of failure detection
+                format: date-time
                 type: string
+                x-kubernetes-validations:
+                - message: detectedAt is immutable
+                  rule: self == oldSelf
+              policyRef:
+                description: policyRef - RemediationPolicy name, that defies processing.
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: policyRef is immutable
+                  rule: self == oldSelf
+              reason:
+                description: reason - cause of pod's failure.
+                enum:
+                - CrashLoopBackOff
+                - ImagePullBackOff
+                - OOMKilled
+                - CreateContainerConfigError
+                - ProbeFailure
+                type: string
+                x-kubernetes-validations:
+                - message: reason is immutable
+                  rule: self == oldSelf
+              targetRef:
+                description: targetRef - Deployment name
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: targetRef is immutable
+                  rule: self == oldSelf
+            required:
+            - detectedAt
+            - policyRef
+            - reason
+            - targetRef
             type: object
           status:
             description: status defines the observed state of Incident
             properties:
-              conditions:
+              attempt:
+                description: attempt - current attempt number
+                format: int32
+                type: integer
+              completedAt:
                 description: |-
-                  conditions represent the current state of the Incident resource.
-                  Each condition has a unique type and reflects the status of a specific aspect of the resource.
-
-                  Standard condition types include:
-                  - "Available": the resource is fully functional
-                  - "Progressing": the resource is being created or updated
-                  - "Degraded": the resource failed to reach or maintain its desired state
-
-                  The status of each condition is one of True, False, or Unknown.
+                  CompletedAt is set when the incident enters a terminal phase (Resolved or Failed).
+                  The detector counts the Deployment's cooldown from it.
+                format: date-time
+                type: string
+              conditions:
+                description: conditions - standard conditions for kubectl describe.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -116,6 +172,52 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              observedGeneration:
+                description: observedGeneration - spec version that operator mentioned
+                format: int64
+                type: integer
+              phase:
+                description: phase - current phase of processing of incident
+                enum:
+                - Detected
+                - Collecting
+                - Sanitizing
+                - Analyzing
+                - Deobfuscating
+                - Validating
+                - AwaitingApproval
+                - Applying
+                - Verifying
+                - Resolved
+                - Failed
+                type: string
+              phaseTransitionTime:
+                description: phaseTransitionTime - cooldown between phases
+                format: date-time
+                type: string
+              resolvedAt:
+                description: resolvedAt - timestamp of resolving
+                format: date-time
+                type: string
+              result:
+                description: result - processing result.
+                enum:
+                - Resolved
+                - RolledBack
+                - AttemptsExhausted
+                - CircuitOpen
+                - Proposed
+                type: string
+              sessionID:
+                description: sessionID - session ID of map table
+                type: string
+              targetGeneration:
+                description: |-
+                  targetGeneration is the generation of the target Deployment after the
+                  fix was applied. Verifying waits until the Deployment controller has
+                  observed it.
+                format: int64
+                type: integer
             type: object
         required:
         - spec

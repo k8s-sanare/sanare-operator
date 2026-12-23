@@ -1,0 +1,13 @@
+apiVersion: remediation.billy-rubin.dev/v1alpha1
+kind: RemediationPolicy
+metadata:
+  name: example-policy
+spec:
+  targetSelector:
+    matchLabels:
+      app: nginx
+  mode: Auto
+  analyzer: Rules
+  maxAttempts: 5
+  allowedPaths:
+    - /spec/template/spec/containers/0/image

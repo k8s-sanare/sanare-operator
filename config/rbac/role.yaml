@@ -5,9 +5,71 @@ metadata:
   name: manager-role
 rules:
 - apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - list
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/log
+  verbs:
+  - get
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - replicasets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
   - remediation.billy-rubin.dev
   resources:
   - incidents
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups:
+  - remediation.billy-rubin.dev
+  resources:
+  - incidents/status
+  - remediationpolicies/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - remediation.billy-rubin.dev
+  resources:
   - remediationpolicies
   verbs:
   - create
@@ -20,16 +82,6 @@ rules:
 - apiGroups:
   - remediation.billy-rubin.dev
   resources:
-  - incidents/finalizers
   - remediationpolicies/finalizers
   verbs:
-  - update
-- apiGroups:
-  - remediation.billy-rubin.dev
-  resources:
-  - incidents/status
-  - remediationpolicies/status
-  verbs:
-  - get
-  - patch
   - update

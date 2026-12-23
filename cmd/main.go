@@ -27,16 +27,21 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	remediationv1alpha1 "github.com/billy-rubin/sanare-operator/api/v1alpha1"
-	"github.com/billy-rubin/sanare-operator/internal/controller"
+	remediationv1alpha1 "github.com/k8s-sanare/sanare-operator/api/v1alpha1"
+	"github.com/k8s-sanare/sanare-operator/internal/analyzer/openai"
+	"github.com/k8s-sanare/sanare-operator/internal/controller"
+	"github.com/k8s-sanare/sanare-operator/internal/sanitizer"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -63,6 +68,8 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
+	var llmBaseURL, llmModel string
+	var llmSeed int
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -82,6 +89,10 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	flag.StringVar(&llmBaseURL, "llm-base-url", "http://localhost:11434/v1",
+		"Root of the OpenAI-compatible API of the analyzer model.")
+	flag.StringVar(&llmModel, "llm-model", "", "Name of the analyzer model with its tag.")
+	flag.IntVar(&llmSeed, "llm-seed", 42, "Sampling seed of the analyzer model.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -165,17 +176,9 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "b5ab6c21.billy-rubin.dev",
-		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-		// when the Manager ends. This requires the binary to immediately end when the
-		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-		// speeds up voluntary leader transitions as the new leader don't have to wait
-		// LeaseDuration time first.
-		//
-		// In the default scaffold provided, the program ends immediately after
-		// the manager stops, so would be fine to enable this option. However,
-		// if you are doing or is intended to do any operation such as perform cleanups
-		// after the manager stops then its usage might be unsafe.
-		// LeaderElectionReleaseOnCancel: true,
+		Cache: cache.Options{
+			DefaultTransform: cache.TransformStripManagedFields(),
+		},
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
@@ -189,11 +192,48 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "remediationpolicy")
 		os.Exit(1)
 	}
+
+	// pods/log is not available through the controller-runtime client.
+	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		setupLog.Error(err, "Failed to create clientset")
+		os.Exit(1)
+	}
+
+	// The key is read from the environment, not from a flag: flags are
+	// visible in the process list.
+	llm, err := openai.New(openai.Config{
+		BaseURL: llmBaseURL,
+		Model:   llmModel,
+		APIKey:  os.Getenv("LLM_API_KEY"),
+		Seed:    llmSeed,
+	})
+	if err != nil {
+		setupLog.Error(err, "Failed to configure analyzer")
+		os.Exit(1)
+	}
+
 	if err := (&controller.IncidentReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Clientset: clientset,
+		Scheme:    mgr.GetScheme(),
+		Contexts:  controller.NewContextStore(),
+		Sanitizer: &sanitizer.Passthrough{},
+		Analyzer:  llm,
+		Recorder:  mgr.GetEventRecorder("sanare-incident-controller"),
+		Clock:     clock.RealClock{},
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "incident")
+		os.Exit(1)
+	}
+
+	if err := (&controller.PodReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "pod")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder
