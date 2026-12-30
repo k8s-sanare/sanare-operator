@@ -1,11 +1,12 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"time"
 
@@ -14,7 +15,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -145,12 +145,11 @@ func (r *IncidentReconciler) ownedReplicaSets(ctx context.Context, dep *appsv1.D
 			owned = append(owned, list.Items[i])
 		}
 	}
-	sort.Slice(owned, func(i, j int) bool {
-		ri, rj := replicaSetRevision(&owned[i]), replicaSetRevision(&owned[j])
-		if ri != rj {
-			return ri > rj
-		}
-		return owned[i].Name < owned[j].Name
+	slices.SortFunc(owned, func(a, b appsv1.ReplicaSet) int {
+		return cmp.Or(
+			cmp.Compare(replicaSetRevision(&b), replicaSetRevision(&a)), // newest first
+			cmp.Compare(a.Name, b.Name),
+		)
 	})
 	return owned, nil
 }
@@ -198,7 +197,7 @@ func (r *IncidentReconciler) failingPods(
 			pods = append(pods, *pod)
 		}
 	}
-	sort.Slice(pods, func(i, j int) bool { return pods[i].Name < pods[j].Name })
+	slices.SortFunc(pods, func(a, b corev1.Pod) int { return cmp.Compare(a.Name, b.Name) })
 	if len(pods) > maxFailingPods {
 		pods = pods[:maxFailingPods]
 	}
@@ -289,12 +288,11 @@ func (r *IncidentReconciler) eventFragments(ctx context.Context, id, namespace s
 	}
 
 	events := list.Items
-	sort.Slice(events, func(i, j int) bool {
-		ti, tj := eventTimestamp(&events[i]), eventTimestamp(&events[j])
-		if !ti.Equal(tj) {
-			return ti.Before(tj)
-		}
-		return events[i].Name < events[j].Name
+	slices.SortFunc(events, func(a, b corev1.Event) int {
+		return cmp.Or(
+			eventTimestamp(&a).Compare(eventTimestamp(&b)),
+			cmp.Compare(a.Name, b.Name),
+		)
 	})
 	if len(events) > maxEventsPerObject {
 		events = events[len(events)-maxEventsPerObject:]
@@ -353,8 +351,8 @@ func (r *IncidentReconciler) containerLogFragments(
 		opts := &corev1.PodLogOptions{
 			Container:  cs.Name,
 			Previous:   previous,
-			TailLines:  ptr.To(logTailLines),
-			LimitBytes: ptr.To(logLimitBytes),
+			TailLines:  new(logTailLines),
+			LimitBytes: new(logLimitBytes),
 		}
 		raw, err := r.Clientset.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, opts).DoRaw(ctx)
 		if err != nil {

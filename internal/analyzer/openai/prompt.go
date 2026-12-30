@@ -1,10 +1,11 @@
 package openai
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/k8s-sanare/sanare-operator/internal/analyzer"
@@ -96,8 +97,8 @@ func buildUserPrompt(in analyzer.Input, maxContentBytes int) string {
 
 	fragments := make([]sanitizer.SanitizedFragment, len(in.Fragments))
 	copy(fragments, in.Fragments)
-	sort.SliceStable(fragments, func(i, j int) bool {
-		return kindPriority(fragments[i].Kind) < kindPriority(fragments[j].Kind)
+	slices.SortStableFunc(fragments, func(a, b sanitizer.SanitizedFragment) int {
+		return cmp.Compare(kindPriority(a.Kind), kindPriority(b.Kind))
 	})
 
 	var b strings.Builder

@@ -31,7 +31,7 @@ func (p *Passthrough) Sanitize(ctx context.Context, req SanitizeRequest) (Saniti
 
 	fragments := make([]SanitizedFragment, len(req.Fragments))
 	for i, f := range req.Fragments {
-		fragments[i] = SanitizedFragment{ID: f.ID, Kind: f.Kind, Content: f.Content}
+		fragments[i] = SanitizedFragment(f)
 	}
 	return SanitizeResponse{
 		Fragments:        fragments,

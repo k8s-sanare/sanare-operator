@@ -52,6 +52,15 @@ linters:
           - dupl
           - lll
         path: internal/*
+      - linters:
+          - goconst
+          - lll
+          - unparam
+        path: _test\.go$
+      - linters:
+          - unparam
+        path: internal/controller/incident_controller\.go$
+        text: handle\w+ - result \d
     paths:
       - third_party$
       - builtin$

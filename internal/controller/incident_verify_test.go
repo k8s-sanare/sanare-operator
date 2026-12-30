@@ -15,7 +15,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	clocktesting "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -48,7 +47,7 @@ var finishedRollout = rollout{
 func newVerifyDeployment(r rollout) *appsv1.Deployment {
 	dep := newCollectDeployment()
 	dep.Generation = testTargetGen
-	dep.Spec.Replicas = ptr.To(testReplicas)
+	dep.Spec.Replicas = new(testReplicas)
 	dep.Status = appsv1.DeploymentStatus{
 		ObservedGeneration: r.observedGeneration,
 		Replicas:           r.replicas,
