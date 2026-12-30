@@ -7,7 +7,6 @@ spec:
     matchLabels:
       app: nginx
   mode: Auto
-  analyzer: Rules
-  maxAttempts: 5
+  analyzer: External
   allowedPaths:
     - /spec/template/spec/containers/0/image

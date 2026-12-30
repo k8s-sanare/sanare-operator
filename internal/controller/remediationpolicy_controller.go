@@ -33,9 +33,8 @@ type RemediationPolicyReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-// +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=remediationpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=remediationpolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=remediationpolicies/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=remediation.billy-rubin.dev,resources=remediationpolicies/finalizers,verbs=update
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.

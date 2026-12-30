@@ -72,16 +72,6 @@ rules:
   resources:
   - remediationpolicies
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
-- apiGroups:
-  - remediation.billy-rubin.dev
-  resources:
-  - remediationpolicies/finalizers
-  verbs:
-  - update

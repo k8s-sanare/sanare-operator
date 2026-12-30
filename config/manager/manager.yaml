@@ -63,6 +63,8 @@ spec:
         args:
           - --leader-elect
           - --health-probe-bind-address=:8081
+          - --llm-model=fake-llm
+          - --llm-base-url=http://fake-llm.sanare-system.svc:11434/v1
         image: controller:latest
         name: manager
         ports:
