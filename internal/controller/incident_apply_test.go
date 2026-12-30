@@ -113,7 +113,7 @@ func newApplyPolicy(mode remediationv1alpha1.Mode, allowedPath string) *remediat
 
 func newApplyIncident() *remediationv1alpha1.Incident {
 	inc := newTestIncident(remediationv1alpha1.PhaseApplying)
-	entered := metav1.NewTime(t0)
+	entered := metav1.NewMicroTime(t0)
 	inc.Status.Attempt = testInitialAttempt
 	inc.Status.SessionID = testSessionID
 	inc.Status.PhaseTransitionTime = &entered

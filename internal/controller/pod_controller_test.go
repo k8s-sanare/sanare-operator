@@ -456,7 +456,7 @@ func TestCreateIncident(t *testing.T) {
 		TargetRef:  testDeployName,
 		PolicyRef:  testPolicyRef,
 		Reason:     v1alpha1.ReasonImagePullBackOff,
-		DetectedAt: metav1.NewTime(t0),
+		DetectedAt: metav1.NewMicroTime(t0),
 	}
 	if inc.Spec.TargetRef != want.TargetRef || inc.Spec.PolicyRef != want.PolicyRef ||
 		inc.Spec.Reason != want.Reason || !inc.Spec.DetectedAt.Equal(&want.DetectedAt) {

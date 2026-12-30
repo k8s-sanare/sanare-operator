@@ -182,7 +182,7 @@ func (r *IncidentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	if incident.Status.Phase != orig.Phase {
-		now := metav1.NewTime(r.now())
+		now := metav1.NewMicroTime(r.now())
 		incident.Status.PhaseTransitionTime = &now
 	}
 
@@ -221,7 +221,7 @@ func (r *IncidentReconciler) recordOutcome(incident *remediationv1alpha1.Inciden
 	case remediationv1alpha1.PhaseResolved:
 		mttr := incident.Status.ResolvedAt.Sub(incident.Spec.DetectedAt.Time)
 		r.Recorder.Eventf(incident, nil, corev1.EventTypeNormal, EventReasonIncidentResolved, "Verify",
-			"Target Deployment recovered, MTTR %s", mttr.Round(time.Second))
+			"Target Deployment recovered, MTTR %s", mttr.Round(time.Millisecond))
 	case remediationv1alpha1.PhaseFailed:
 		reason, message := "Unknown", ""
 		if cond := meta.FindStatusCondition(incident.Status.Conditions, ConditionFailed); cond != nil {
@@ -232,11 +232,13 @@ func (r *IncidentReconciler) recordOutcome(incident *remediationv1alpha1.Inciden
 	}
 }
 
+// now returns the current time with the precision of MicroTime, so that
+// durations in logs and Events match the timestamps in the status.
 func (r *IncidentReconciler) now() time.Time {
 	if r.Clock == nil {
-		return time.Now()
+		return time.Now().Truncate(time.Microsecond)
 	}
-	return r.Clock.Now()
+	return r.Clock.Now().Truncate(time.Microsecond)
 }
 
 // handleNew accepts a freshly created Incident. detectedAt is set by the
@@ -774,12 +776,14 @@ func failIncident(incident *remediationv1alpha1.Incident, now time.Time, reason,
 }
 
 // resolveIncident moves the incident to Resolved at time now. resolvedAt
-// and completedAt are the same moment: MTTR is resolvedAt - detectedAt.
+// and completedAt are the same moment, but completedAt keeps whole seconds
+// only: MTTR is resolvedAt - detectedAt.
 func resolveIncident(incident *remediationv1alpha1.Incident, now time.Time) {
-	resolved := metav1.NewTime(now)
+	resolved := metav1.NewMicroTime(now)
+	completed := metav1.NewTime(now)
 	incident.Status.Phase = remediationv1alpha1.PhaseResolved
 	incident.Status.ResolvedAt = &resolved
-	incident.Status.CompletedAt = &resolved
+	incident.Status.CompletedAt = &completed
 	incident.Status.Result = remediationv1alpha1.ResultResolved
 }
 

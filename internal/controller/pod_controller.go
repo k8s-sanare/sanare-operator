@@ -283,7 +283,7 @@ func (r *PodReconciler) createIncident(
 			TargetRef:  dep.Name,
 			PolicyRef:  policy.Name,
 			Reason:     reason,
-			DetectedAt: metav1.NewTime(r.now()),
+			DetectedAt: metav1.NewMicroTime(r.now()),
 		},
 	}
 	if err := r.Create(ctx, incident); err != nil {

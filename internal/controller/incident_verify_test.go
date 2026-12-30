@@ -66,13 +66,21 @@ func newVerifyDeployment(r rollout) *appsv1.Deployment {
 
 func newVerifyIncident(targetGeneration int64) *remediationv1alpha1.Incident {
 	inc := newTestIncident(remediationv1alpha1.PhaseVerifying)
-	entered := metav1.NewTime(t0)
+	entered := metav1.NewMicroTime(t0)
 	inc.Labels = map[string]string{LabelTarget: testDeploymentName}
-	inc.Spec.DetectedAt = metav1.NewTime(t0.Add(-testDetectionDelay))
+	inc.Spec.DetectedAt = metav1.NewMicroTime(t0.Add(-testDetectionDelay))
 	inc.Status.Attempt = testInitialAttempt
 	inc.Status.SessionID = testSessionID
 	inc.Status.TargetGeneration = targetGeneration
 	inc.Status.PhaseTransitionTime = &entered
+	return inc
+}
+
+// newVerifyIncidentDetectedAt returns an incident in Verifying that was
+// detected at the given time.
+func newVerifyIncidentDetectedAt(detected time.Time) *remediationv1alpha1.Incident {
+	inc := newVerifyIncident(testTargetGen)
+	inc.Spec.DetectedAt = metav1.NewMicroTime(detected)
 	return inc
 }
 
@@ -171,6 +179,16 @@ func TestIncidentReconcile_Verifying(t *testing.T) {
 			policy:           newTestPolicy(remediationv1alpha1.ModeAuto),
 			targetGeneration: testTargetGen,
 			sinceEntered:     30 * time.Second,
+			wantPhase:        remediationv1alpha1.PhaseResolved,
+			wantResult:       remediationv1alpha1.ResultResolved,
+			wantWrites:       1,
+		},
+		{
+			name:             "rollout finished within a second",
+			deployment:       newVerifyDeployment(finishedRollout),
+			policy:           newTestPolicy(remediationv1alpha1.ModeAuto),
+			targetGeneration: testTargetGen,
+			sinceEntered:     300 * time.Millisecond,
 			wantPhase:        remediationv1alpha1.PhaseResolved,
 			wantResult:       remediationv1alpha1.ResultResolved,
 			wantWrites:       1,
@@ -295,8 +313,10 @@ func runVerifyingCase(t *testing.T, tt verifyingCase) {
 	if resolved == nil || !resolved.Time.Equal(now) {
 		t.Fatalf("resolvedAt = %v, want %v", resolved, now)
 	}
-	if completed == nil || !completed.Time.Equal(now) {
-		t.Errorf("completedAt = %v, want %v", completed, now)
+	// completedAt is metav1.Time and keeps whole seconds only.
+	wantCompleted := now.Truncate(time.Second)
+	if completed == nil || !completed.Time.Equal(wantCompleted) {
+		t.Errorf("completedAt = %v, want %v", completed, wantCompleted)
 	}
 	wantMTTR := testDetectionDelay + tt.sinceEntered
 	if mttr := resolved.Sub(after.Spec.DetectedAt.Time); mttr != wantMTTR {
@@ -348,6 +368,15 @@ func TestIncidentReconcile_OutcomeEvents(t *testing.T) {
 			},
 			// detectedAt is a minute before Verifying was entered at t0.
 			wantEvent: "Normal IncidentResolved Target Deployment recovered, MTTR 1m0s",
+		},
+		{
+			name:     "resolved within a second",
+			incident: newVerifyIncidentDetectedAt(t0.Add(-350 * time.Millisecond)),
+			objs: []client.Object{
+				newVerifyDeployment(finishedRollout),
+				newTestPolicy(remediationv1alpha1.ModeAuto),
+			},
+			wantEvent: "Normal IncidentResolved Target Deployment recovered, MTTR 350ms",
 		},
 		{
 			name:      "failed",

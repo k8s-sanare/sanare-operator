@@ -86,7 +86,7 @@ type IncidentSpec struct {
 	// detectedAt - time stamp of failure detection
 	// +required
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="detectedAt is immutable"
-	DetectedAt metav1.Time `json:"detectedAt"`
+	DetectedAt metav1.MicroTime `json:"detectedAt"`
 
 	// approval - подтверждение применения правки человеком (режим Approval).
 	// Единственное изменяемое поле spec.
@@ -110,11 +110,11 @@ type IncidentStatus struct {
 
 	// phaseTransitionTime - cooldown between phases
 	// +optional
-	PhaseTransitionTime *metav1.Time `json:"phaseTransitionTime,omitempty"`
+	PhaseTransitionTime *metav1.MicroTime `json:"phaseTransitionTime,omitempty"`
 
 	// resolvedAt - timestamp of resolving
 	// +optional
-	ResolvedAt *metav1.Time `json:"resolvedAt,omitempty"`
+	ResolvedAt *metav1.MicroTime `json:"resolvedAt,omitempty"`
 
 	// CompletedAt is set when the incident enters a terminal phase (Resolved or Failed).
 	// The detector counts the Deployment's cooldown from it.

@@ -1,0 +1,12 @@
+"/Users/timur/Projects/k8s-operator/bin/controller-gen" rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
+"/Users/timur/Projects/k8s-operator/bin/controller-gen" object:headerFile="hack/boilerplate.go.txt",year=2026 paths="./..."
+go fmt ./...
+go vet ./...
+go run ./cmd/main.go --llm-model=fake-llm --zap-log-level=debug --zap-time-encoding=rfc3339nano
+2026-12-30T17:49:19.047406+01:00	ERROR	setup	Failed to start manager	{"error": "error listening on :8081: listen tcp :8081: bind: address already in use"}
+main.main
+	/Users/timur/Projects/k8s-operator/cmd/main.go:184
+runtime.main
+	/opt/homebrew/Cellar/go/1.27.3/libexec/src/runtime/proc.go:302
+exit status 1
+make: *** [run] Error 1
