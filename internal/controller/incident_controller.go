@@ -397,7 +397,7 @@ func (r *IncidentReconciler) handleSanitizing(ctx context.Context, incident *rem
 	case errors.Is(err, sanitizer.ErrInvalidArgument):
 		// A contract violation on our side: retrying the same request cannot help.
 		log.Error(err, "Sanitizer rejected the request")
-		failIncident(incident, r.now(), ReasonSanitizerRejected, err.Error())
+		failIncident(incident, r.now(), ReasonSanitizerRejected, "sanitizer rejected the request")
 		return ctrl.Result{}, nil
 
 	case errors.Is(err, sanitizer.ErrSessionNotFound):
@@ -413,7 +413,7 @@ func (r *IncidentReconciler) handleSanitizing(ctx context.Context, incident *rem
 	if inPhase := r.now().Sub(phaseEnteredAt(incident)); inPhase >= sanitizeDeadline {
 		log.Error(err, "Sanitizer unavailable for too long", "inPhase", inPhase.Round(time.Second).String())
 		failIncident(incident, r.now(), ReasonSanitizerUnavailable,
-			fmt.Sprintf("sanitizer unavailable for %s: %v", inPhase.Round(time.Second), err))
+			fmt.Sprintf("sanitizer unavailable for %s", inPhase.Round(time.Second)))
 		return ctrl.Result{}, nil
 	}
 
@@ -689,17 +689,18 @@ func (r *IncidentReconciler) handleVerifying(ctx context.Context, incident *reme
 
 // sanitize calls the sanitizer with a timeout and checks the response
 // against the request. A response that breaks the contract is an error:
-// the sanitizer is outside the operator's trust boundary.
+// the sanitizer is outside the operator's trust boundary. For the same
+// reason only the class of an error is returned, never its text.
 func (r *IncidentReconciler) sanitize(ctx context.Context, req sanitizer.SanitizeRequest) (sanitizer.SanitizeResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, sanitizerCallTimeout)
 	defer cancel()
 
 	resp, err := r.Sanitizer.Sanitize(ctx, req)
 	if err != nil {
-		return sanitizer.SanitizeResponse{}, fmt.Errorf("sanitize: %w", err)
+		return sanitizer.SanitizeResponse{}, fmt.Errorf("sanitize: %w", sanitizer.ErrorClass(err))
 	}
 	if err := sanitizer.ValidateSanitizeResponse(req, resp); err != nil {
-		return sanitizer.SanitizeResponse{}, err
+		return sanitizer.SanitizeResponse{}, fmt.Errorf("sanitize response: %w", sanitizer.ErrorClass(err))
 	}
 	return resp, nil
 }
@@ -716,7 +717,7 @@ func (r *IncidentReconciler) endSession(ctx context.Context, incident *remediati
 
 	_, err := r.Sanitizer.EndSession(ctx, sanitizer.EndSessionRequest{SessionID: incident.Status.SessionID})
 	if err != nil {
-		logf.FromContext(ctx).Error(err, "Failed to end sanitizer session")
+		logf.FromContext(ctx).Error(sanitizer.ErrorClass(err), "Failed to end sanitizer session")
 	}
 }
 

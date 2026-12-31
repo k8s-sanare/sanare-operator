@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -189,5 +190,32 @@ func TestPassthrough(t *testing.T) {
 
 	if _, err := p.EndSession(context.Background(), EndSessionRequest{SessionID: testSessionID}); err != nil {
 		t.Errorf("EndSession() error = %v", err)
+	}
+}
+
+func TestErrorClass(t *testing.T) {
+	const secret = "password=hunter2"
+	tests := []struct {
+		name string
+		err  error
+		want error
+	}{
+		{name: "nil"},
+		{name: "invalid argument", err: fmt.Errorf("%w: %s", ErrInvalidArgument, secret), want: ErrInvalidArgument},
+		{name: "session not found", err: fmt.Errorf("%w: %s", ErrSessionNotFound, secret), want: ErrSessionNotFound},
+		{name: "resource exhausted", err: fmt.Errorf("%w: %s", ErrResourceExhausted, secret), want: ErrResourceExhausted},
+		{name: "unavailable", err: fmt.Errorf("%w: %s", ErrUnavailable, secret), want: ErrUnavailable},
+		{name: "internal", err: fmt.Errorf("%w: %s", ErrInternal, secret), want: ErrInternal},
+		{name: "deadline", err: fmt.Errorf("%s: %w", secret, context.DeadlineExceeded), want: ErrUnavailable},
+		{name: "canceled", err: fmt.Errorf("%s: %w", secret, context.Canceled), want: ErrUnavailable},
+		{name: "unknown", err: errors.New(secret), want: ErrInternal},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Identity, not errors.Is: a wrapped error would keep the text.
+			if got := ErrorClass(tt.err); !errors.Is(got, tt.want) {
+				t.Errorf("ErrorClass() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

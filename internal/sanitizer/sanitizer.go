@@ -199,3 +199,25 @@ var (
 	// ErrInternal (INTERNAL and any other code): a failure inside the sanitizer.
 	ErrInternal = errors.New("sanitizer: internal error")
 )
+
+// ErrorClass returns the contract error that err belongs to and drops
+// everything else. The text of a sanitizer error comes from outside the
+// operator's trust boundary and may quote the data being sanitized, so only
+// the class may reach the status, Events and logs. Unknown errors are
+// ErrInternal, except an expired or canceled context: it is ErrUnavailable.
+func ErrorClass(err error) error {
+	if err == nil {
+		return nil
+	}
+	for _, class := range []error{
+		ErrInvalidArgument, ErrSessionNotFound, ErrResourceExhausted, ErrUnavailable, ErrInternal,
+	} {
+		if errors.Is(err, class) {
+			return class
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return ErrUnavailable
+	}
+	return ErrInternal
+}

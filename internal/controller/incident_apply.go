@@ -42,7 +42,8 @@ var errUnknownTokens = errors.New("fix contains tokens unknown to the session")
 
 // restorePatch substitutes original values for the tokens in the values of
 // ops. One Restore item is sent per operation; paths are never sent, because
-// they must not contain tokens.
+// they must not contain tokens. Only the class of a sanitizer error is
+// returned, never its text: it may quote restored values.
 func (r *IncidentReconciler) restorePatch(ctx context.Context, sessionID string, ops []analyzer.PatchOp) ([]analyzer.PatchOp, error) {
 	req := sanitizer.RestoreRequest{
 		SessionID: sessionID,
@@ -57,10 +58,10 @@ func (r *IncidentReconciler) restorePatch(ctx context.Context, sessionID string,
 
 	resp, err := r.Sanitizer.Restore(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("restore: %w", err)
+		return nil, fmt.Errorf("restore: %w", sanitizer.ErrorClass(err))
 	}
 	if err := sanitizer.ValidateRestoreResponse(req, resp); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("restore response: %w", sanitizer.ErrorClass(err))
 	}
 	if n := len(resp.UnknownTokens); n > 0 {
 		return nil, fmt.Errorf("%w: %d tokens", errUnknownTokens, n)
